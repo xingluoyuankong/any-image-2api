@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · any-image-2api</title>
+<link rel="stylesheet" href="/static/style.css?v=panel10">
+<style>
+.login-wrap{max-width:420px;margin:80px auto;padding:24px}
+.login-wrap input{width:100%;margin-top:10px}
+.login-wrap button{width:100%;margin-top:14px}
+</style>
+</head>
+<body>
+<div class="shell"><div class="main"><div class="content">
+  <div class="panel login-wrap" id="loginBox">
+    <div style="font-size:22px;font-weight:700">any-image-2api</div>
+    <div class="muted" style="margin-top:6px">登录后密钥自动填入控制台，你自己在浏览器里复制，不用先知道密钥</div>
+    <input id="loginUser" placeholder="账号" autocomplete="username">
+    <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password">
+    <button class="btn primary" id="loginBtn">登录</button>
+    <button class="btn" id="setupBtn" style="display:none">首次设置账号</button>
+    <div class="muted" id="loginMsg" style="margin-top:12px"></div>
+    <div class="muted" style="margin-top:12px">登录成功后自动跳到控制台，右上角会填好密钥，点“显示密钥”或“复制密钥”你自己复制。</div>
+  </div>
+</div></div></div>
+<script>
+const $ = s => document.querySelector(s);
+function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+async function doLogin(){
+  const u = $('#loginUser').value.trim(), p = $('#loginPass').value;
+  if(!u){ $('#loginMsg').textContent = '请先填账号'; $('#loginUser').focus(); return; }
+  if(!p){ $('#loginMsg').textContent = '请先填密码'; $('#loginPass').focus(); return; }
+  try{
+    const r = await fetch('/api/panel/login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username:u, password:p})});
+    const j = await r.json();
+    if(!r.ok) throw new Error(j.error?.message || r.status);
+    lsSet('a2i.key', j.api_key);
+    $('#loginMsg').textContent = '登录成功，正在跳到控制台…';
+    location.href = '/console';
+  }catch(e){ $('#loginMsg').textContent = '登录失败：' + e.message; }
+}
+async function doSetup(){
+  const u = $('#loginUser').value.trim(), p = $('#loginPass').value;
+  if(!u){ $('#loginMsg').textContent = '请先填账号'; return; }
+  if(!p){ $('#loginMsg').textContent = '请先填密码'; return; }
+  try{
+    const r = await fetch('/api/panel/setup', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username:u, password:p})});
+    const j = await r.json();
+    if(!r.ok) throw new Error(j.error?.message || r.status);
+    lsSet('a2i.key', j.api_key);
+    location.href = '/console';
+  }catch(e){ $('#loginMsg').textContent = '设置失败：' + e.message; }
+}
+$('#loginBtn').onclick = doLogin;
+$('#setupBtn').onclick = doSetup;
+$('#loginPass').addEventListener('keydown', e => { if(e.key==='Enter') doLogin(); });
+fetch('/api/panel/status').then(r=>r.json()).then(j=>{
+  if(!j.configured){
+    $('#loginMsg').textContent = '面板账号未配置：填账号密码，点“首次设置账号”，设完即登录';
+    $('#setupBtn').style.display = 'block';
+  } else {
+    $('#loginMsg').textContent = '面板账号已配置：填账号密码，点“登录”';
+  }
+}).catch(()=>{});
+</script>
+</body>
+</html>

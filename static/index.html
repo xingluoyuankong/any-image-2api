@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>any-image-2api 控制台</title>
+<script>try{var t=localStorage.getItem('a2i.theme')||'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="/static/style.css?v=panel12">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><div class="logo">i2</div><div><div class="title">any-image-2api</div><div class="sub">console v1</div></div></div>
+    <nav class="nav" id="nav">
+      <a href="#overview" data-nav="overview"><span>◎</span><span>概览</span></a>
+      <a href="#studio" data-nav="studio"><span>✦</span><span>生图工作台</span></a>
+      <a href="#models" data-nav="models"><span>▦</span><span>模型列表</span></a>
+      <a href="#channels" data-nav="channels"><span>⇄</span><span>渠道</span></a>
+      <a href="#proxies" data-nav="proxies"><span>◈</span><span>代理池</span></a>
+      <a href="#jobs" data-nav="jobs"><span>◷</span><span>历史</span></a>
+      <a href="#config" data-nav="config"><span>⚙</span><span>配置 / 接入</span></a>
+    </nav>
+    <div class="muted" style="padding:14px;font-size:12px">零依赖 stdlib · 渠道描述符 + 适配器。<br>模型列表按渠道展示顺序排列。</div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <h2 id="pageTitle">概览</h2><span class="sp"></span>
+      <span class="conn" id="conn"><span class="dot"></span><span id="connText">未连接</span></span>
+      <input id="keyInput" type="password" placeholder="API Key" style="width:220px">
+      <button class="btn" id="saveKeyBtn">保存密钥</button>
+      <button class="btn" id="themeBtn" title="切换明暗主题">◐</button>
+    </header>
+    <div class="content">
+      <div class="panel" id="loginPanel">
+        <b>已登录</b><span class="muted" style="margin-left:8px">密钥已填到右上角，你自己在浏览器里复制；没登录时控制台会自动跳到独立登录页</span>
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+          <button class="btn" id="panelLogoutBtn">退出登录</button>
+          <button class="btn" id="copyKeyBtn">复制密钥</button>
+          <button class="btn" id="toggleKeyBtn">显示密钥</button>
+          <a class="btn" href="/login">去登录页</a>
+          <span class="muted" id="panelMsg"></span>
+        </div>
+      </div>
+      <section class="view" id="view-overview" data-view="overview"><div id="body-overview"></div></section>
+      <section class="view" id="view-studio" data-view="studio">
+        <div class="panel">
+          <label class="field"><span>提示词</span><textarea id="prompt" rows="4" placeholder="描述你想生成的图片，例如：一只赛博朋克风格的猫"></textarea></label>
+          <label class="field"><span>模型筛选（按模型名 / 说明 / 渠道过滤，留空显示全部）</span><input id="modelFilter" placeholder="如 flux、turbo、midgenai"></label>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">
+            <label class="field"><span>模型（按渠道顺序分组，裸名显示；不可用已置灰禁用，默认 midgenai/sdxl_lightning）</span><select id="model"><option value="">正在加载模型列表…</option></select></label>
+            <label class="field"><span>风格（转提示词后缀，auto 不拼）</span><select id="style"><option value="auto">auto（不拼，由上游按提示词语义决定）</option><option value="movie">movie 电影</option><option value="cartoon">cartoon 卡通</option><option value="space">space 太空</option><option value="horror">horror 恐怖</option><option value="nature">nature 自然</option></select></label>
+            <label class="field"><span>比例</span><select id="ratio"><option value="1:1">1:1 1024x1024</option><option value="16:9">16:9 1024x576</option><option value="9:16">9:16 576x1024</option><option value="21:9">21:9 1024x448</option><option value="4:3">4:3 1024x768</option><option value="3:2">3:2 1024x682</option><option value="2:3">2:3 682x1024</option><option value="4:5">4:5 800x1000</option></select></label>
+            <label class="field"><span>步数（服务端按模型上限钳制） <span id="stepsVal">10</span></span><input type="range" id="steps" min="1" max="16" value="10"></label>
+          </div>
+          <label class="field"><span>负向提示词（可选，原 Worker 默认空）</span><input id="neg" placeholder="留空"></label>
+          <button class="btn primary" id="genBtn">生成图片</button>
+          <div id="genMsg" class="muted" style="margin-top:10px"></div>
+          <div class="result" id="genResult"></div>
+        </div>
+      </section>
+      <section class="view" id="view-models" data-view="models">
+        <div class="panel">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="modelSearch" placeholder="搜模型，如 flux、nano、imagefree" style="flex:2;min-width:200px">
+            <select id="modelChannel" style="flex:1;min-width:140px"><option value="">全部渠道</option></select>
+            <button class="btn" id="modelRefreshBtn">刷新</button>
+          </div>
+          <div class="muted" id="modelCount" style="margin-top:8px"></div>
+        </div>
+        <div id="body-models"></div>
+      </section>
+      <section class="view" id="view-channels" data-view="channels"><div id="body-channels"></div></section>
+      <section class="view" id="view-proxies" data-view="proxies">
+        <div class="panel">
+          <b>代理池</b><span class="muted" style="margin-left:8px">pollinations 生成按轮询使用池子（池空时直连）。只显示 host:port，代理凭证绝不回显。</span>
+          <div class="muted" id="proxyStatus" style="margin-top:8px"></div>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+            <input id="proxyInput" placeholder="http://user:pass@host:port 或 socks5://host:port" style="flex:2;min-width:220px">
+            <button class="btn primary" id="proxyAddBtn">添加代理</button>
+            <button class="btn" id="proxyRefreshBtn">刷新</button>
+          </div>
+          <div style="margin-top:10px">
+            <textarea id="proxyImportInput" rows="4" style="width:100%" placeholder="批量导入：每行一条，支持 http(s)://[user:pass@]host:port 或 socks5://[user:pass@]host:port，空行与 # 注释行跳过"></textarea>
+            <div style="display:flex;gap:8px;margin-top:6px"><button class="btn primary" id="proxyImportBtn">批量导入</button></div>
+          </div>
+          <div class="muted" id="proxyMsg" style="margin-top:8px"></div>
+        </div>
+        <div id="body-proxies"></div>
+      </section>
+      <section class="view" id="view-jobs" data-view="jobs"><div id="body-jobs"></div><div class="result" id="jobDetail"></div></section>
+      <section class="view" id="view-config" data-view="config"><div id="body-config"></div></section>
+    </div>
+  </div>
+</div>
+<script src="/static/app.js?v=panel19"></script>
+</body>
+</html>

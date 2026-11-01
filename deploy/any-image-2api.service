@@ -1,0 +1,18 @@
+[Unit]
+Description=any-image-2api - MidgenAI image gateway (any-video style)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/any-image-2api
+Environment=ANY_IMAGE_HOST=127.0.0.1
+Environment=ANY_IMAGE_PORT=17891
+ExecStart=/usr/bin/python3 main.py
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/any-image-2api.log
+StandardError=append:/var/log/any-image-2api.log
+[Install]
+WantedBy=multi-user.target

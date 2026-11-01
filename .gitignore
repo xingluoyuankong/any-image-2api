@@ -1,0 +1,11 @@
+# 运行期数据与凭证：绝不进仓库
+data/
+# Python 缓存
+__pycache__/
+*.py[cod]
+# 本地杂项
+*.log
+.env
+*.bak
+*.bak-*
+.DS_Store
