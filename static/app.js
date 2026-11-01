@@ -166,7 +166,7 @@ async function renderJobs(){
   try{
     const j = await api('/api/jobs?limit=100'); setConn(true);
     if(!j.jobs.length){ $('#body-jobs').innerHTML = '<div class="notice">暂无历史</div>'; return; }
-    $('#body-jobs').innerHTML = `<table><thead><tr><th>时间</th><th>渠道/模型</th><th>提示词</th><th>状态</th><th>耗时</th><th></th></tr></thead><tbody>` +
+    $('#body-jobs').innerHTML = `<div class="muted">图片保留 1 天，到期自动清理（图与对应历史一起删）。</div><table><thead><tr><th>时间</th><th>渠道/模型</th><th>提示词</th><th>状态</th><th>耗时</th><th></th></tr></thead><tbody>` +
       j.jobs.map(x => `<tr><td class="mono">${x.created ? new Date(x.created*1000).toLocaleString() : ''}</td><td>${esc(x.channel)}<br><span class="muted">${esc(x.model)}</span></td><td>${esc((x.prompt||'').slice(0,60))}</td><td><span class="tag ${x.status==='success'?'ok':x.status==='failed'?'bad':''}">${esc(x.status)}</span></td><td>${x.duration_s!=null?esc(x.duration_s)+'s':''}</td><td><button class="btn" onclick="viewJob('${esc(x.id)}')">查看</button></td></tr>`).join('') + `</tbody></table>`;
   }catch(e){ $('#body-jobs').innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
 }

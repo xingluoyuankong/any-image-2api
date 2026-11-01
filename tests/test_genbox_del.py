@@ -59,9 +59,9 @@ check("G5 api channels = 4", names == ["midgenai", "pollinations", "imagefree", 
       f"names={names}")
 with urllib.request.urlopen(BASE + "/console", timeout=30) as resp:
     console = resp.read().decode()
-with urllib.request.urlopen(BASE + "/static/app.js?v=panel19", timeout=30) as resp:
+with urllib.request.urlopen(BASE + "/static/app.js?v=panel20", timeout=30) as resp:
     js = resp.read().decode()
-check("G6 console panel19, no genbox text", "panel19" in console and "genbox" not in js,
-      f"panel19={'panel19' in console} genbox_in_js={'genbox' in js}")
+check("G6 console panel20, no genbox text", "panel20" in console and "genbox" not in js,
+      f"panel20={'panel20' in console} genbox_in_js={'genbox' in js}")
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

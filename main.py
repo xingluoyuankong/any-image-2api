@@ -302,6 +302,115 @@ def append_job(rec):
         pass
 
 
+# 图片保留期（主人 2026-11-01 定：1 天）：media 文件 + 对应历史记录到期自动清理。
+# 机制：网关内 daemon 线程每小时扫一次，启动时先扫一次；不另加 cron，重启自动恢复。
+# 规则（只删到期的，不碰新鲜的）：删 mtime 超保留期的 media 文件；jobs.jsonl 只删
+# “已超保留期且图已不在”的记录（新鲜失败记录保留、图还在的记录不动）；async_map
+# 只清超期条目（进行中任务天然新鲜，不受影响）。保留期走环境变量，默认 86400 秒。
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+MEDIA_TTL_S = _env_int("ANY_IMAGE_MEDIA_TTL_S", 86400)
+MEDIA_CLEANUP_INTERVAL_S = _env_int("ANY_IMAGE_MEDIA_CLEANUP_INTERVAL_S", 3600)
+_MEDIA_EXTS = (".png", ".jpg", ".webp", ".gif")
+
+
+def _media_path_for(job_id, media_dir):
+    for ext in _MEDIA_EXTS:
+        p = os.path.join(media_dir, job_id + ext)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _cleanup_expired_media(data_dir=None, ttl_s=None, now=None):
+    """删过期图片 + 对应历史，返回 (删图数, 清历史数, 清 async 数)。"""
+    data_dir = data_dir or DATA_DIR
+    ttl_s = MEDIA_TTL_S if ttl_s is None else ttl_s
+    now = time.time() if now is None else now
+    cutoff = now - ttl_s
+    media_dir = os.path.join(data_dir, "media")
+    deleted_imgs = 0
+    try:
+        for fn in os.listdir(media_dir):
+            p = os.path.join(media_dir, fn)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                    os.unlink(p)
+                    deleted_imgs += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    pruned_jobs = 0
+    jobs_file = os.path.join(data_dir, "jobs.jsonl")
+    try:
+        with _JOB_LOCK:
+            try:
+                with open(jobs_file, encoding="utf-8") as f:
+                    lines = f.readlines()
+            except OSError:
+                lines = []
+            kept = []
+            for ln in lines:
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    kept.append(ln)
+                    continue
+                jid = rec.get("id")
+                created = rec.get("created", 0) or 0
+                if jid and created < cutoff and _media_path_for(jid, media_dir) is None:
+                    pruned_jobs += 1
+                    continue
+                kept.append(ln)
+            if pruned_jobs:
+                tmp = jobs_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp, jobs_file)
+    except OSError:
+        pass
+    pruned_async = 0
+    async_file = os.path.join(data_dir, "async_map.json")
+    try:
+        with _ASYNC_LOCK:
+            try:
+                with open(async_file, encoding="utf-8") as f:
+                    m = json.load(f)
+                if not isinstance(m, dict):
+                    m = {}
+            except Exception:
+                m = {}
+            for aid in list(m.keys()):
+                ent = m.get(aid) or {}
+                if (ent.get("created", 0) or 0) < cutoff and ent.get("status") != "processing":
+                    del m[aid]
+                    pruned_async += 1
+            if pruned_async:
+                tmp = async_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(m, f, ensure_ascii=False)
+                os.replace(tmp, async_file)
+    except OSError:
+        pass
+    return deleted_imgs, pruned_jobs, pruned_async
+
+
+def _media_cleanup_loop():
+    while True:
+        try:
+            d, j, a = _cleanup_expired_media()
+            print(f"[any-image-2api] media-cleanup: 删图 {d} 张，清历史 {j} 条，清 async {a} 条", flush=True)
+        except Exception as e:
+            print(f"[any-image-2api] media-cleanup error: {e}", flush=True)
+        time.sleep(MEDIA_CLEANUP_INTERVAL_S)
+
+
 # async 任务映射：aid -> {status, channel, model, prompt, created, ...}，
 # 完成时补 job_id/duration_s/aspect_ratio/mime/宽高，或失败 error。
 # 落盘在 data/async_map.json 而不是只放内存：网关重启后轮询仍能找到已完成
@@ -1196,6 +1305,12 @@ def main():
     srv = Server((host, port), Handler)
     print(f"[any-image-2api] listening {host}:{port} channels={list(CHANNELS)}", flush=True)
     print(f"[any-image-2api] console http://{host}:{port}/console", flush=True)
+    try:
+        d, j, a = _cleanup_expired_media()
+        print(f"[any-image-2api] media-cleanup(startup): 删图 {d} 张，清历史 {j} 条，清 async {a} 条", flush=True)
+    except Exception as e:
+        print(f"[any-image-2api] media-cleanup(startup) error: {e}", flush=True)
+    threading.Thread(target=_media_cleanup_loop, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
