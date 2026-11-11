@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +32,10 @@ import urllib.request
 
 BASE = "https://stablehorde.net/api/v2"
 ANON_KEY = "0000000000"  # 官方匿名约定值，不是私有凭证
+# 可选：AI_HORDE_API_KEY 环境变量，或 data/horde_api_key.txt（600，gitignore）。
+# 匿名账号 key 可通过 any-register 的 reCAPTCHA 静默通过流程拿到（sites/horde/register.py）；
+# 实测新号 kudos=0 并不能显著缩短排队（优先级靠累积 kudos/worker 贡献），有 key 只是
+# 让请求归属可查。没有就退回匿名，行为不变。
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
@@ -74,7 +79,19 @@ class HordeChannel:
         self.timeout = int(spec.get("timeout") or 300)
 
     def credential_status(self):
-        return {"mode": "anonymous", "key_present": False}
+        return {"mode": "api_key_optional", "key_present": bool(self._api_key())}
+
+    def _api_key(self):
+        key = (os.environ.get("AI_HORDE_API_KEY") or "").strip()
+        if key:
+            return key
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "data", "horde_api_key.txt")
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            return ""
 
     def _request(self, path, payload=None, method=None, timeout=30):
         url = BASE + path
@@ -82,7 +99,7 @@ class HordeChannel:
         req = urllib.request.Request(
             url, data=data,
             headers={
-                "apikey": ANON_KEY,
+                "apikey": self._api_key() or ANON_KEY,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "User-Agent": UA,
