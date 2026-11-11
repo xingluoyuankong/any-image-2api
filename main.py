@@ -168,6 +168,14 @@ def load_channels():
         except Exception as e:
             print(f"[any-image-2api] 渠道描述符 {name} 读取失败: {e}", flush=True)
             continue
+        # 可选：spec 里声明 requires_env 时，缺任一环境变量就跳过该渠道。
+        # 用途：需要私有凭证的渠道（如 Cloudflare Workers AI）在没配凭证时不进
+        # /v1/models，避免列出必然 400 的模型；配好凭证重启即自动生效。
+        required = spec.get("requires_env") or []
+        missing = [k for k in required if not (os.environ.get(k) or "").strip()]
+        if missing:
+            print(f"[any-image-2api] 渠道 {ch_name} 未启用（缺环境变量: {', '.join(missing)}）", flush=True)
+            continue
         adapter_ref = spec.get("adapter") or f"channels.{ch_name}:{ch_name.title()}Channel"
         try:
             mod_name, cls_name = adapter_ref.split(":", 1)
@@ -183,7 +191,7 @@ CHANNELS = load_channels()
 DEFAULT_CHANNEL = "midgenai" if "midgenai" in CHANNELS else (next(iter(CHANNELS), ""))
 
 # 渠道展示顺序（模型列表、渠道页、工作台下拉共用）：可用且快的在前。
-CHANNEL_ORDER = ["midgenai", "pollinations", "imagefree", "freeforai", "horde"]
+CHANNEL_ORDER = ["midgenai", "pollinations", "imagefree", "freeforai", "horde", "cloudflare"]
 
 
 def ordered_channels():
@@ -202,6 +210,7 @@ CHANNEL_STATUS = {
     "imagefree": ("partial", "文生图可用；图生图需 Turnstile，求解器超时拿不到 token"),
     "freeforai": ("available", "文生图可用，约 20 秒"),
     "horde": ("limited", "AI Horde 匿名分布式：无需注册/无需 key，但匿名 kudos 低、队列可达数百位，实测排队约 2 分钟出图；status 返回 R2 WebP URL 由适配器下载。timeout 300s"),
+    "cloudflare": ("available", "Workers AI 每日 10,000 Neurons 免费额度（00:00 UTC 重置），flux-1-schnell 4步512²≈43 neurons≈230 张/天；需 CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN，未配凭证时该渠道不加载"),
 }
 
 
@@ -672,6 +681,16 @@ def _do_generate_inner(channel_name, model, prompt, body):
         width, height = _horde_size(ar, body.get("width"), body.get("height"), body.get("size"))
         alias = (model or "stable_diffusion").strip().lower()
         upstream_model = alias.split("/", 1)[1] if "/" in alias else alias
+        steps_applied, applied_style = steps, None
+    elif channel_name == "cloudflare":
+        # Workers AI：模型别名由适配器 MODEL_MAP 映射成 @cf/... 全名，宽高如实记录请求值
+        #（上游按 tile/step 计费，不套 midgenai 的 REAL_MODELS 尺寸表）。
+        from channels.cloudflare import MODEL_MAP as _cf_models
+        alias = (model or "flux-1-schnell").strip().lower()
+        alias = alias.split("/", 1)[1] if "/" in alias else alias
+        upstream_model = _cf_models.get(alias, alias)
+        width = body.get("width") or 512
+        height = body.get("height") or 512
         steps_applied, applied_style = steps, None
     else:
         # 并发安全：调用参数在这里用纯函数算出来，不读适配器上的共享 last_call

@@ -18,6 +18,7 @@
     "phoenix-1.0": {"description": "Leonardo Phoenix 1.0（530/512tile + 10/step）", "kind": "real_model", "upstream_id": "@cf/leonardo/phoenix-1.0"}
   },
   "name": "cloudflare",
+  "requires_env": ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"],
   "proxy": "",
   "supports": {"chat": false, "credits": true, "image": true, "login": false, "models": true, "upload": false, "verify": false, "video": false},
   "timeout": 120,
