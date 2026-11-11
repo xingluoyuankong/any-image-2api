@@ -1,0 +1,26 @@
+{
+  "adapter": "channels.cloudflare:CloudflareChannel",
+  "base_url": "https://api.cloudflare.com/client/v4/accounts",
+  "display_name": "Cloudflare Workers AI（每日 10,000 Neurons 免费）",
+  "endpoints": {
+    "generate": {"method": "POST", "path": "/{account_id}/ai/run/{model}"}
+  },
+  "extra": {
+    "note": "官方 2026-10-20 定价页：free allocation 10,000 Neurons/day，00:00 UTC 重置。flux-1-schnell 4步512²≈43 neurons≈230张/天。需 CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN（环境变量，绝不入库）。REST 路径已实测（无凭证 401 Authentication error 而非 404）。适配器对 result 里图片字段做多形态兜底，真跑通后按实测收紧。"
+  },
+  "kind": "image",
+  "models": {
+    "flux-1-schnell": {"description": "FLUX.1 Schnell（4.8 neurons/512tile + 9.6/step，最省额度）", "kind": "real_model", "upstream_id": "@cf/black-forest-labs/flux-1-schnell"},
+    "flux-2-dev": {"description": "FLUX.2 Dev（18.75/输入tile/step + 37.5/输出tile/step）", "kind": "real_model", "upstream_id": "@cf/black-forest-labs/flux-2-dev"},
+    "flux-2-klein-4b": {"description": "FLUX.2 Klein 4B（5.37/输入tile + 26.05/输出tile）", "kind": "real_model", "upstream_id": "@cf/black-forest-labs/flux-2-klein-4b"},
+    "flux-2-klein-9b": {"description": "FLUX.2 Klein 9B（1363.64/首MP）", "kind": "real_model", "upstream_id": "@cf/black-forest-labs/flux-2-klein-9b"},
+    "lucid-origin": {"description": "Leonardo Lucid Origin（636/512tile + 12/step）", "kind": "real_model", "upstream_id": "@cf/leonardo/lucid-origin"},
+    "phoenix-1.0": {"description": "Leonardo Phoenix 1.0（530/512tile + 10/step）", "kind": "real_model", "upstream_id": "@cf/leonardo/phoenix-1.0"}
+  },
+  "name": "cloudflare",
+  "proxy": "",
+  "supports": {"chat": false, "credits": true, "image": true, "login": false, "models": true, "upload": false, "verify": false, "video": false},
+  "timeout": 120,
+  "transports": ["urllib"],
+  "user_agent": "any-image-2api/cloudflare-adapter/1"
+}
