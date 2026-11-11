@@ -1,0 +1,37 @@
+{
+  "adapter": "channels.horde:HordeChannel",
+  "base_url": "https://stablehorde.net/api/v2",
+  "display_name": "AI Horde (stablehorde.net，匿名分布式)",
+  "endpoints": {
+    "generate": {"method": "POST", "path": "/generate/async"},
+    "check": {"method": "GET", "path": "/generate/check/{id}"},
+    "status": {"method": "GET", "path": "/generate/status/{id}"}
+  },
+  "extra": {
+    "note": "2026-11-11 端到端实测：匿名 apikey=0000000000 提交 202 拿 id；check 轮询 queue_position 714 约 2 分钟 done；status 的 generations[0].img 是 R2 WebP URL（不是 base64），适配器已负责下载并编码。匿名队列优先级低，timeout 给 300s。steps<=20、宽高<=512 以控 kudos。"
+  },
+  "kind": "image",
+  "models": {
+    "stable_diffusion": {
+      "description": "AI Horde 通用 SD 池（匿名，上游自动分配 worker，实测 worker=squeeko）",
+      "kind": "real_model",
+      "upstream_id": "stable_diffusion"
+    },
+    "sdxl": {
+      "description": "AI Horde SDXL 系模型池（Juggernaut XL / Nova Flat XL / Pony Diffusion XL）",
+      "kind": "real_model",
+      "upstream_id": "sdxl"
+    },
+    "flux": {
+      "description": "AI Horde Flux.1 Schnell 池（若在线 worker 为 0 会排队较久）",
+      "kind": "real_model",
+      "upstream_id": "flux"
+    }
+  },
+  "name": "horde",
+  "proxy": "",
+  "supports": {"chat": false, "credits": false, "image": true, "login": false, "models": true, "upload": false, "verify": false, "video": false},
+  "timeout": 300,
+  "transports": ["urllib"],
+  "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}

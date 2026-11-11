@@ -183,9 +183,7 @@ CHANNELS = load_channels()
 DEFAULT_CHANNEL = "midgenai" if "midgenai" in CHANNELS else (next(iter(CHANNELS), ""))
 
 # 渠道展示顺序（模型列表、渠道页、工作台下拉共用）：可用且快的在前。
-# 已删渠道（aifreeforever、horde、huggingface、genbox）不在列表里，调它们会 400 未知渠道；
-# 新渠道默认排在已排序渠道之后、按名字母顺序，不会一上线就插到最前面抢默认位置。
-CHANNEL_ORDER = ["midgenai", "pollinations", "imagefree", "freeforai"]
+CHANNEL_ORDER = ["midgenai", "pollinations", "imagefree", "freeforai", "horde"]
 
 
 def ordered_channels():
@@ -203,6 +201,7 @@ CHANNEL_STATUS = {
     "pollinations": ("limited", "flux 匿名 2026-10-31 晚起大多 401（重试 25 次 0 转成功，属常态拒绝）、偶尔通，换 WARP 出口仍 401、与 IP 无关；sana 走 legacy 正常；匿名另有 45 秒/IP 限流，402 先试本机 WARP 出口（免等）、不通再按 Retry after 自动等；无 key 时不能传 seed，klein 暂未列出"),
     "imagefree": ("partial", "文生图可用；图生图需 Turnstile，求解器超时拿不到 token"),
     "freeforai": ("available", "文生图可用，约 20 秒"),
+    "horde": ("limited", "AI Horde 匿名分布式：无需注册/无需 key，但匿名 kudos 低、队列可达数百位，实测排队约 2 分钟出图；status 返回 R2 WebP URL 由适配器下载。timeout 300s"),
 }
 
 
@@ -666,6 +665,14 @@ def _do_generate_inner(channel_name, model, prompt, body):
         (width, height) = _poll_size(size=body.get("size"), aspect_ratio=ar,
                                      width=body.get("width"), height=body.get("height"))
         width, height, steps_applied, applied_style = width, height, steps, None
+    elif channel_name == "horde":
+        # AI Horde 匿名分布式：宽高由适配器按 aspect_ratio/size 钳到 64 倍数（<=512），
+        # 这里只如实记录调用方请求的模型别名与步数，不套 midgenai 的 REAL_MODELS。
+        from channels.horde import _size_for as _horde_size
+        width, height = _horde_size(ar, body.get("width"), body.get("height"), body.get("size"))
+        alias = (model or "stable_diffusion").strip().lower()
+        upstream_model = alias.split("/", 1)[1] if "/" in alias else alias
+        steps_applied, applied_style = steps, None
     else:
         # 并发安全：调用参数在这里用纯函数算出来，不读适配器上的共享 last_call
         #（上一版用 last_call 在并行时会被另一线程覆盖，lightning 会被记成 base）
