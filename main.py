@@ -207,10 +207,11 @@ def ordered_channels():
 CHANNEL_STATUS = {
     "midgenai": ("available", "文生图可用；上游 2026-11-26 起只支持 flux2_klein / flux2_klein_cf / flux1_schnell，sdxl_base 与 sdxl_lightning 已删（上游 400 Unsupported model）；不给 model 时默认 flux2_klein"),
     "pollinations": ("limited", "flux 匿名 2026-10-31 晚起大多 401（重试 25 次 0 转成功，属常态拒绝）、偶尔通，换 WARP 出口仍 401、与 IP 无关；sana 走 legacy 正常；匿名另有 45 秒/IP 限流，402 先试本机 WARP 出口（免等）、不通再按 Retry after 自动等；无 key 时不能传 seed，klein 暂未列出"),
-    "imagefree": ("partial", "文生图可用；图生图需 Turnstile，求解器超时拿不到 token"),
+    "imagefree": ("partial", "文生图可用；图生图：求解器出 token 已通（85.7 秒，2026-12-01 实测），但 /ai-photo-editor 路径从 AWS 出口被 Cloudflare 502，编辑器调用已改走代理池轮换（池空时仍直连，仍 502），需干净代理才能真跑通"),
     "freeforai": ("available", "文生图可用，约 20 秒"),
     "horde": ("limited", "AI Horde 匿名分布式：无需注册/无需 key，但匿名 kudos 低、队列可达数百位，实测排队约 2 分钟出图；status 返回 R2 WebP URL 由适配器下载。timeout 300s"),
     "cloudflare": ("available", "Workers AI 每日 10,000 Neurons 免费额度（00:00 UTC 重置），flux-1-schnell 4步512²≈43 neurons≈230 张/天；需 CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN，未配凭证时该渠道不加载"),
+    "perchance": ("limited", "Cloudflare 403：AWS 直连/WARP/沙箱出口全被拦（2026-12-01 实测），须池子里有干净代理才能生成；userKey 缺失时 503 明说；池空时调用会快速 502 报错，不会空等"),
 }
 
 
@@ -282,6 +283,9 @@ def channel_from(model, explicit):
     # imagefree 单一模型：裸名 imagefree 也走 imagefree 渠道，不落回默认 midgenai
     if model and model.strip().lower() in ("imagefree", "imagefree:imagefree"):
         return "imagefree"
+    # perchance 单一模型：裸名 perchance 同理
+    if model and model.strip().lower() in ("perchance", "perchance:perchance"):
+        return "perchance"
     if model and ":" in model:
         head = model.split(":", 1)[0].strip()
         if head.lower() in CHANNELS:
@@ -699,6 +703,12 @@ def _do_generate_inner(channel_name, model, prompt, body):
         width = body.get("width") or 512
         height = body.get("height") or 512
         steps_applied, applied_style = steps, None
+    elif channel_name == "perchance":
+        # 单一模型 perchance/image；宽高按上游 resolution 三档记
+        from channels.perchance import size_for as _pc_size
+        _sp, width, height = _pc_size(ar)
+        upstream_model = "perchance-image"
+        width, height, steps_applied, applied_style = width, height, steps, None
     else:
         # 并发安全：调用参数在这里用纯函数算出来，不读适配器上的共享 last_call
         #（上一版用 last_call 在并行时会被另一线程覆盖，lightning 会被记成 base）
@@ -921,8 +931,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/proxies":
             self._send(200, {"proxies": masked_proxies(), "count": len(load_proxies()),
                              "solver_configured": solver_configured(),
-                             "in_use_by": ["pollinations"],
-                             "note": "pollinations 生成按轮询使用池子（池空时直连；代理坏了自动轮换/回落直连）；其余渠道直连。"})
+                             "in_use_by": ["pollinations", "perchance", "imagefree"],
+                             "note": "pollinations 与 perchance 生成、imagefree 图生图的编辑器调用按轮询使用池子（池空时直连；代理坏了自动轮换/回落直连）；其余渠道直连。"})
             return
         if path == "/api/channels":
             out = []

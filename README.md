@@ -27,14 +27,15 @@ sudo systemctl enable --now any-image-2api
 - 控制台登录：`POST /api/panel/setup` 设账号密码（存 `data/panel_auth.json`
   的 sha256 哈希），之后 `POST /api/panel/login`。
 
-## 渠道（2026-11-01 现状，4 渠道 7 模型）
+## 渠道（2026-12-01 现状，5 渠道 8 模型）
 
 | 渠道 | 模型 | 说明 |
 | --- | --- | --- |
 | midgenai | sdxl_base、sdxl_lightning、flux2_klein | 仅文生图；sdxl_base 上游偶发 120 秒超时 |
 | pollinations | flux、sana | 见下方 pollinations 说明 |
-| imagefree | z-image-turbo（文生图） | 图生图是另一模型 FireRed-Image-Edit，需 Turnstile 求解器 |
+| imagefree | z-image-turbo（文生图） | 图生图是另一模型 FireRed-Image-Edit，需 Turnstile 求解器，见下方 |
 | freeforai | flux-dev | 约 20 秒 |
+| perchance | image | 免费无限；见下方 perchance 说明（出口被 CF 拦，需干净代理） |
 
 已删渠道（不稳定/上游问题，删前均有备份）：aifreeforever、horde、
 huggingface、genbox。调已删渠道返回 400 未知渠道。
@@ -54,14 +55,16 @@ huggingface、genbox。调已删渠道返回 400 未知渠道。
 - 代理池：`GET /api/proxies`（打码列表）、`POST /api/proxies`（单条加）、
   `POST /api/proxies/import`（批量导入）、`POST /api/proxies/delete`。
 
-## 代理池（pollinations 轮询）
+## 代理池（pollinations / perchance 轮询、imagefree 图生图）
 
 - 池子文件 `data/proxies.txt`，每行一个代理 URL，现读现用，控制台改动
   立即生效，不用重启。
-- pollinations 生成初始出口即池子轮询：http/https 走 urllib 原生代理，
-  socks5 走 curl 临时配置文件（凭证与 URL 绝不上命令行）；代理本身连不上
-  立刻轮换（每调用最多 2 次，不重复试同一桶），轮换用完回落直连。
-- 池空时行为与无池子完全一致（直连）。其余渠道直连，不走池子。
+- pollinations、perchance 生成与 imagefree 图生图的编辑器调用按轮询用池子：
+  http/https 走 urllib 原生代理，socks5 走 curl 临时配置文件（凭证与 URL
+  绝不上命令行）；代理本身连不上或被上游 Cloudflare 拦时立刻轮换，
+  轮换用完回落直连。
+- 池空时行为与无池子完全一致（直连）。imagefree 文生图与 freeforai、
+  midgenai 直连，不走池子。
 
 ## pollinations 说明（实测结论）
 
@@ -81,6 +84,32 @@ huggingface、genbox。调已删渠道返回 400 未知渠道。
 拿 token：求解器地址与密钥只读环境变量 `CF_SOLVER_API_KEY`
 或 `data/cf_solver_key.txt`（600），文件不存在时图生图报 503。
 文生图（z-image-turbo）不需要 token。
+求解超时 180 秒（2026-12-01 实测出 token 用了 85.7 秒，默认 90 秒太贴边）。
+编辑器 API（upload-url / 提交 / 状态轮询）走代理池轮询：2026-12-01 实测
+`/ai-photo-editor` 路径从 AWS 直连与 WARP 全回 Cloudflare 502，但沙箱与
+华为出口能正常打开，说明编辑器没死，是 AWS 出口被 CF 拦；池子里有干净
+代理才能真跑通，池空时调用会快速 502 明说原因。
+
+## perchance 说明（2026-12-01 逆向结论）
+
+- 协议来自 eeemoon/perchance imagegen.py 源码：POST
+  `image-generation.perchance.org/api/generate`，全部参数放 query
+  （prompt、negativePrompt、userKey、seed、resolution、guidanceScale、
+  channel=ai-text-to-image-generator、subChannel=public、requestId、
+  __cache_bust）；status=queued 时隔 4 秒重发，success 后
+  GET `/downloadTemporaryImage?imageId=` 取图；invalid_key / invalid_data
+  立刻报错。分辨率三档：512x512 / 512x768 / 768x512。
+- 上游模型名未公开（第三方称 SD 系），模型列表只列一个 `perchance/image`，
+  风格参数暂不支持（风格表未接入，不假装映射）。
+- userKey：环境变量 `PERCHANCE_USER_KEY` 优先，否则
+  `data/perchance_userkey.txt`（600，每次调用现读）。缺 key 时 503 明说，
+  取 key 办法：浏览器里打开生成器页面生成一次，从开发者工具网络请求里
+  找到 `/verifyUser` 响应中的 userKey 写入该文件。invalid_key 时 401 直报。
+- 出口现状（2026-12-01 实测）：AWS 直连、WARP、沙箱出口调 generate 与
+  verifyUser 全被 Cloudflare “Just a moment” 403，从未走到 API 逻辑；
+  适配器全部调用走代理池轮询（最多 5 个池代理 + WARP + 直连），全部出口
+  都 403 时 502 明说需干净代理。池空时调用会快速 502，不会空等。
+- 注意：该站允许生成和展示成人内容，网关原样透传提示词、不做内容过滤。
 
 ## 并发与限制
 
@@ -96,9 +125,15 @@ huggingface、genbox。调已删渠道返回 400 未知渠道。
 - 保留期走环境变量：`ANY_IMAGE_MEDIA_TTL_S`（默认 86400）、
   `ANY_IMAGE_MEDIA_CLEANUP_INTERVAL_S`（默认 3600）。
 
+## 新增渠道
+
+只加两文件：`config/channels/<名>.json` + `channels/<名>.py`（实现 `generate()`），重启服务即生效。
+
 ## 测试
 
 ```bash
 python3 tests/test_poll_retry.py channels/pollinations.py   # 单测，无需联网
+python3 tests/test_perchance.py                            # 单测，无需联网
+python3 tests/test_imagefree_editor.py                     # 单测，无需联网
 python3 tests/test_genbox_del.py <base_url> <api_key>        # 删除回归 + keeper
 ```

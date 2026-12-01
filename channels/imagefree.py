@@ -32,13 +32,14 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .solver import SolverNotConfigured, solve_turnstile
+from .solver import ProxyRotator, SolverNotConfigured, solve_turnstile
 
 BASE_URL = "https://imagefree.net"
 SITEKEY = "0x4AAAAAACE-XLGoQUckKKm_"
@@ -104,18 +105,158 @@ def _get_json(url, referer, timeout=30):
         raise UpstreamError(e.code, f"上游服务错误 ({e.code}): {text}")
 
 
+class _EditorTransportError(Exception):
+    pass
+
+
+def _is_cf_502(status, body):
+    """Cloudflare 502 拦截页特征：502 + error code: 502 / Cloudflare 字样。"""
+    if status != 502:
+        return False
+    text = body[:2000].decode("utf-8", "ignore") if isinstance(body, (bytes, bytearray)) else str(body)[:2000]
+    return "error code: 502" in text or "Cloudflare" in text
+
+
+def _editor_once(method, url, payload, referer, timeout, proxy):
+    """编辑器 API 单次调用，返回 (status, body_bytes)。
+    proxy=None 直连；http/https 走 urllib ProxyHandler；socks5 走 curl -K。
+    传输层失败抛 _EditorTransportError；上游 HTTP 状态原样返回。"""
+    headers = _headers(referer)
+    if proxy:
+        u = urllib.parse.urlparse(proxy)
+        if u.scheme in ("socks5", "socks5h"):
+            return _editor_via_socks(method, url, payload, headers, timeout, proxy)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=min(timeout, 30)) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            return e.code, body
+        except Exception as e:
+            raise _EditorTransportError(f"代理请求失败: {type(e).__name__}: {str(e)[:200]}")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        return e.code, body
+    except Exception as e:
+        raise _EditorTransportError(f"直连请求失败: {type(e).__name__}: {str(e)[:200]}")
+
+
+def _editor_via_socks(method, url, payload, headers, timeout, socks_url):
+    """经指定 SOCKS5 出口调编辑器 API（池子 socks5 共用）。
+    URL 与头写 600 临时配置走 curl -K；POST 体写另一份 600 临时文件走
+    data-binary @file（体里有 Turnstile token，600 + 用完即删，绝不进日志）。"""
+    import subprocess
+    import tempfile
+    cap = min(timeout, 30)
+    cfg = None
+    body_file = None
+    try:
+        fd, cfg = tempfile.mkstemp(prefix="if-socks-", suffix=".cfg")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f'url = "{url}"\n')
+            f.write(f'socks5-hostname = "{socks_url}"\n')
+            for k, v in headers.items():
+                f.write(f'header = "{k}: {v}"\n')
+            if method == "POST":
+                bfd, body_file = tempfile.mkstemp(prefix="if-socks-body-", suffix=".json")
+                with os.fdopen(bfd, "wb") as bf:
+                    bf.write(json.dumps(payload).encode() if payload is not None else b"")
+                f.write('request = "POST"\n')
+                f.write(f'data-binary = "@{body_file}"\n')
+            f.write("silent = true\n")
+            f.write(f"max-time = {cap}\n")
+        out = subprocess.run(["curl", "-K", cfg, "-w", "\n%{http_code}"],
+                             capture_output=True, timeout=cap + 5)
+    except Exception as e:
+        raise _EditorTransportError(f"SOCKS 调用失败: {type(e).__name__}")
+    finally:
+        for p in (cfg, body_file):
+            if p:
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+    body = out.stdout or b""
+    try:
+        *data_parts, code_line = body.rsplit(b"\n", 1)
+        code = int(code_line.strip())
+        data = b"\n".join(data_parts)
+    except Exception:
+        raise _EditorTransportError("SOCKS 返回解析失败")
+    if out.returncode != 0 or code == 0:
+        raise _EditorTransportError(f"SOCKS 调用失败: curl={out.returncode} HTTP={code}")
+    return code, data
+
+
+def _editor_json(method, url, payload, referer, timeout=30):
+    """编辑器 API 调用（upload-url / 提交 / 状态轮询）：走代理池轮换。
+    2026-12-01 实测：/ai-photo-editor 路径从 AWS 直连与 WARP 全回 Cloudflare
+    502（页面本身也 502），但沙箱与华为出口能正常打开，说明编辑器没死，
+    是 AWS 出口被 CF 拦。池子里有干净代理时走池子；池空时仍直连试一次
+    （行为与改前一致，仍会 502，明说原因）。WARP 不试：它的 502 是
+    CF→源站的错，与出口 IP 无关，换出口没用。CF 502 与传输失败换下一个
+    出口；其它 HTTP 状态（400 等）是 API 本身的回答，立刻报不轮换。"""
+    cands = []
+    try:
+        rot = ProxyRotator()
+        for _ in range(min(rot.count(), 5)):
+            p = rot.next()
+            if p and p not in cands:
+                cands.append(p)
+    except Exception:
+        pass
+    cands.append(None)
+    last_err = None
+    for proxy in cands:
+        try:
+            status, body = _editor_once(method, url, payload, referer, timeout, proxy)
+        except _EditorTransportError as e:
+            last_err = str(e)
+            continue
+        if _is_cf_502(status, body):
+            last_err = f"Cloudflare 502（出口 {proxy or '直连'}）"
+            continue
+        if status != 200:
+            raise UpstreamError(status, f"上游服务错误 ({status}): {body[:300].decode('utf-8', 'ignore')}")
+        try:
+            return json.loads(body.decode("utf-8", "ignore"))
+        except Exception:
+            raise UpstreamError(502, f"上游返回非 JSON: {body[:300].decode('utf-8', 'ignore')}")
+    raise UpstreamError(502, "imagefree 编辑器路径被 Cloudflare 拦截：全部出口均 502。"
+                        "解决办法：往网关代理池（/console 代理池页）导入干净出口代理后再试。"
+                        + (f"（最后一次：{last_err}）" if last_err else ""))
+
+
 def _download(url, timeout=60):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
-def _poll(status_url, referer, timeout=180, interval=2.0):
+def _poll(status_url, referer, timeout=180, interval=2.0, via_pool=False):
     deadline = time.time() + timeout
     while True:
         if time.time() > deadline:
             raise UpstreamError(504, "上游生成超时")
-        data = _get_json(status_url, referer)
+        if via_pool:
+            data = _editor_json("GET", status_url, None, referer)
+        else:
+            data = _get_json(status_url, referer)
         st = data.get("status")
         if st == "completed":
             image = data.get("image")
@@ -193,7 +334,9 @@ class ImagefreeChannel:
         # 图生图串行锁（听风站同款并发=1），避免同出口多任务互相顶掉
         with _EDIT_LOCK:
             try:
-                token = solve_turnstile(BASE_URL + "/ai-photo-editor", SITEKEY)
+                # 求解超时放 180 秒：2026-12-01 实测 solver 给 imagefree 编辑器页出 token 用了 85.7 秒，
+                # 默认 90 秒太贴边，慢一次就误判求解失败。token 本身约 5 分钟有效，180 秒仍在其内。
+                token = solve_turnstile(BASE_URL + "/ai-photo-editor", SITEKEY, timeout=180)
             except SolverNotConfigured:
                 raise UpstreamError(503, "imagefree 图生图需要 Turnstile token，服务器未配置求解器（cf_solver_key 文件缺失），文生图不受影响")
             except Exception as e:
@@ -203,9 +346,12 @@ class ImagefreeChannel:
                 ctype = "image/jpeg"
             elif image_bytes[:4] == b"RIFF":
                 ctype = "image/webp"
-            up = _post_json(BASE_URL + "/api/ai-photo-editor/upload-url",
-                            {"filename": "edit.png", "content_type": ctype},
-                            BASE_URL + "/ai-photo-editor")
+            # 编辑器 API 三步全走池轮换（upload-url / 提交 / 状态轮询）：
+            # 2026-12-01 实测这三步从 AWS 直连与 WARP 全是 Cloudflare 502，
+            # 池空时 _editor_json 会直连试一次（行为与改前一致）。
+            up = _editor_json("POST", BASE_URL + "/api/ai-photo-editor/upload-url",
+                              {"filename": "edit.png", "content_type": ctype},
+                              BASE_URL + "/ai-photo-editor")
             upload_url, public_url = up.get("uploadUrl"), up.get("publicUrl")
             if not upload_url or not public_url:
                 raise UpstreamError(502, f"上传响应缺 uploadUrl/publicUrl: {str(up)[:200]}")
@@ -217,13 +363,13 @@ class ImagefreeChannel:
                         raise UpstreamError(502, f"上传图片失败: HTTP {resp.status}")
             except urllib.error.HTTPError as e:
                 raise UpstreamError(e.code, f"上传图片失败: HTTP {e.code}")
-            sub = _post_json(BASE_URL + "/api/ai-photo-editor",
-                             {"image_url": public_url, "prompt": final_prompt, "turnstile_token": token},
-                             BASE_URL + "/ai-photo-editor")
+            sub = _editor_json("POST", BASE_URL + "/api/ai-photo-editor",
+                               {"image_url": public_url, "prompt": final_prompt, "turnstile_token": token},
+                               BASE_URL + "/ai-photo-editor")
             tid = sub.get("taskId")
             if not tid:
                 raise UpstreamError(502, f"图生图未返回 taskId: {str(sub)[:200]}")
             image_url = _poll(BASE_URL + "/api/ai-photo-editor/status?taskId=" + urllib.parse.quote(tid),
-                              BASE_URL + "/ai-photo-editor", timeout=self.timeout)
+                              BASE_URL + "/ai-photo-editor", timeout=self.timeout, via_pool=True)
             raw = _download(image_url)
             return base64.b64encode(raw).decode()
