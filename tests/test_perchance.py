@@ -53,9 +53,9 @@ def make_ch(timeout=180):
 
 def fake_request_factory(script, calls):
     """script: list of (url-must-contain, status, body-bytes) in call order."""
-    def fake(method, url, params, timeout, proxy=None):
+    def fake(method, url, params, timeout, proxy=None, json_body=None):
         calls.append({"method": method, "url": url, "params": dict(params),
-                      "proxy": proxy})
+                      "proxy": proxy, "json_body": json_body})
         idx = len(calls) - 1
         if idx >= len(script):
             raise AssertionError(f"unexpected extra call #{idx + 1}: {method} {url}")
@@ -67,7 +67,7 @@ def fake_request_factory(script, calls):
 
 # --- A) size_for ---
 print("A) size_for")
-check("1:1 -> 512x512", mod.size_for("1:1") == ("512x512", 512, 512))
+check("1:1 -> 768x768", mod.size_for("1:1") == ("768x768", 768, 768))
 check("16:9 -> 768x512", mod.size_for("16:9") == ("768x512", 768, 512))
 check("9:16 -> 512x768", mod.size_for("9:16") == ("512x768", 512, 768))
 check("unknown -> 512x512", mod.size_for("21:9") == ("512x512", 512, 512))
@@ -88,10 +88,15 @@ t0 = time.time()
 out = make_ch().generate("a cat", aspect_ratio="1:1", seed=0)
 check("returns b64 of the PNG", out == base64.b64encode(PNG).decode())
 check("3 calls (queued, success, download)", len(calls) == 3, f"got {len(calls)}")
-check("generate params carry channel", calls[0]["params"].get("channel") == "ai-text-to-image-generator")
-check("generate params carry subChannel", calls[0]["params"].get("subChannel") == "public")
-check("generate params resolution 512x512", calls[0]["params"].get("resolution") == "512x512")
-check("seed 0 -> -1 (random)", calls[0]["params"].get("seed") == -1)
+check("URL params carry userKey", calls[0]["params"].get("userKey") == "test-key")
+check("URL params carry __cacheBust (camelCase)",
+      "__cacheBust" in calls[0]["params"] and "__cache_bust" not in calls[0]["params"])
+check("URL params carry adAccessCode", "adAccessCode" in calls[0]["params"])
+check("body carries channel", (calls[0]["json_body"] or {}).get("channel") == "ai-text-to-image-generator")
+check("body carries subChannel", (calls[0]["json_body"] or {}).get("subChannel") == "public")
+check("body resolution 768x768", (calls[0]["json_body"] or {}).get("resolution") == "768x768")
+check("body prompt", (calls[0]["json_body"] or {}).get("prompt") == "a cat")
+check("seed 0 -> -1 (random)", (calls[0]["json_body"] or {}).get("seed") == -1)
 check("download uses imageId", calls[2]["params"].get("imageId") == "abc123")
 check("queued retry slept ~4s", 3.5 <= time.time() - t0 <= 6.0, f"{time.time() - t0:.1f}s")
 
@@ -120,6 +125,32 @@ try:
     check("raises", False)
 except mod.UpstreamError as e:
     check("status 400", e.status == 400, f"got {e.status}")
+check("1 call only", len(calls) == 1)
+
+# --- D2) invalid_parameter fail-fast ---
+print("D2) invalid_parameter fail-fast")
+calls = []
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "invalid_parameter"}).encode()),
+], calls)
+try:
+    make_ch().generate("a cat")
+    check("raises", False)
+except mod.UpstreamError as e:
+    check("status 400", e.status == 400, f"got {e.status}")
+check("1 call only", len(calls) == 1)
+
+# --- D3) too_many_requests -> 429 when deadline is near ---
+print("D3) too_many_requests past deadline")
+calls = []
+mod._request = fake_request_factory([
+    ("/generate", 429, json.dumps({"status": "too_many_requests"}).encode()),
+], calls)
+try:
+    make_ch(timeout=1).generate("a cat")
+    check("raises", False)
+except mod.UpstreamError as e:
+    check("status 429", e.status == 429, f"got {e.status}")
 check("1 call only", len(calls) == 1)
 
 # --- E) no userKey ---
@@ -226,6 +257,11 @@ try:
     d = json.loads(body)
     check("POST 200 + method POST", status == 200 and d["method"] == "POST")
     check("POST query encoded", d["path"] == "/echo?prompt=x+y")
+    status, body, ctype = REAL_REQUEST("POST", f"http://127.0.0.1:{port}/echo",
+                                       {"userKey": "k"}, timeout=10,
+                                       json_body={"prompt": "hi", "seed": -1})
+    d = json.loads(body)
+    check("POST JSON body sent", status == 200 and json.loads(d["body"]) == {"prompt": "hi", "seed": -1})
     status, body, ctype = REAL_REQUEST("GET", f"http://127.0.0.1:{port}/cf",
                                        {}, timeout=10)
     check("CF page status 403", status == 403)

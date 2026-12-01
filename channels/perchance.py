@@ -1,29 +1,37 @@
 # -*- coding: utf-8 -*-
 """Perchance 渠道适配器：免费无限生图反代。
 
-协议来源（2026-12-01 逆向，源码实锤，不是文档猜测）：
-- eeemoon/perchance imagegen.py：BASE_URL =
-  https://image-generation.perchance.org/api；POST /generate 时全部参数
-  放 query（prompt、negativePrompt、userKey、__cache_bust、seed、
-  resolution、guidanceScale、channel=ai-text-to-image-generator、
-  subChannel=public、requestId）；status=success 时取 imageId，
-  其它（queued）隔 4 秒重发同一请求，直到超时；invalid_key / invalid_data
-  立刻报错；取图 GET /downloadTemporaryImage?imageId=。
-- 分辨率取该库的三档：square 512x512、portrait 512x768、landscape 768x512。
-  较新的 wrapper（akashayguta/perchance-image-api）默认 768x768，
-  但 512 档是源码库实测可用的，保守取 512 档。
+协议来源（2026-12-01 逆向，页面实测抓包，不是文档猜测）：
+- 2026-12-01 晚 v16 抓包（华为 Camoufox，页面自己点生成）：页面 POST
+  /api/generate 时，URL 只带 4 个参数（userKey、requestId（小数）、
+  adAccessCode（空）、__cacheBust（小数，驼峰）），其余参数（prompt、
+  negativePrompt、seed、resolution、guidanceScale、channel、
+  subChannel、userKey、adAccessCode、requestId）全部放在 JSON 请求体里，
+  Content-Type: application/json。eeemoon 旧库把全部参数放 query 的
+  写法已失效（上游回 invalid_parameter）。
+- 轮询：页面 POST /generate 后，轮询 GET /getUserQueuePosition 与
+  GET /awaitExistingGenerationRequest；同时也会重发 /generate。
+  /generate 的 status=success 时取 imageId（v11 实测）。
+- 取图：页面用 GET /downloadTemporaryImageViaProxy?t=<token>；旧库的
+  GET /downloadTemporaryImage?imageId= 仍保留作首选（若失效再跟进）。
+- 分辨率：页面默认（1:1）用 768x768（v16 实测），旧库 512 档已过期；
+  1:1 取 768x768，其余比例暂沿用 512 档待实测。
 - userKey 从 /verifyUser 响应体里拿，需要在真实浏览器里现铸 Turnstile
   token 后由页面自己的 JS 调 verifyUser；本适配器不自己铸 token。
-- createTicket 不在基本生成流程里（eeemoon 的 image() 没调它），不发。
+- userKey 认 IP：key 只在取它的那个出口 IP 上有效（2026-12-01 实测：
+  华为取的 key 在 AWS 调回 invalid_key，AWS 本地取的 key 在 AWS 调
+  通过）。所以 key 必须在网关本机（AWS）取，见 harvest 脚本。
+- createTicket 不在基本生成流程里，不发。
 - 上游模型名未公开（第三方称 SD 系），不编造模型名；模型列表只列一个
   perchance/image，风格参数暂不支持（风格表未接入，不假装映射）。
 
 出口现状（2026-12-01 实测，决定性）：
 - AWS 直连、WARP（两个出口 IP）、沙箱出口调 generate 与 verifyUser 全回
   Cloudflare "Just a moment" 403，从未走到 API 逻辑；有 key 也一样。
-- 所以本适配器全部 API 调用走网关自有代理池轮询（channels/solver.py 的
-  ProxyRotator，现读 data/proxies.txt），池空时仍会走直连/WARP 试一次，
-  但那两条路实测已被拦，最终报错会明说“需干净代理”。
+  但 2026-12-01 晚实测：网关在 AWS 上用浏览器同款请求头调 /generate，
+  拿到的是 API 的 JSON（invalid_key / invalid_parameter / 429），不是
+  CF 拦截页——说明 /generate 的 API 调用本身能通（CF 拦的是页面/verifyUser，
+  不是 /generate）。所以本适配器 /generate 走直连即可（仍保留池轮换兜底）。
 - 全部出口都 403 时不再无限重试：每个 API 调用最多换 5 个池代理 + WARP
   一次 + 直连一次，随后 502 明说上游 Cloudflare 拦截与解决办法。
 
@@ -62,9 +70,9 @@ MAX_POOL_ROTATIONS = 5
 # generate 轮询间隔（eeemoon 库实测 4 秒）。
 POLL_INTERVAL_S = 4.0
 
-# 比例 → 上游 resolution（eeemoon 库三档，512 系）。
+# 比例 → 上游 resolution（页面实测：1:1 用 768x768；其余暂用 512 档待实测）。
 RESOLUTIONS = {
-    "1:1": "512x512",
+    "1:1": "768x768",
     "3:4": "512x768",
     "4:3": "768x512",
     "9:16": "512x768",
@@ -117,23 +125,30 @@ def _is_cf_block(status, body):
             or "error code: 403" in text or "cf-challenge" in text.lower())
 
 
-def _request(method, url, params, timeout, proxy=None):
+def _request(method, url, params, timeout, proxy=None, json_body=None):
     """一次 HTTP 调用，返回 (status, body_bytes, content_type)。
     proxy=None 走直连；http/https 代理走 urllib 原生 ProxyHandler；
     socks5 走 curl -K（凭证与 URL 写 600 临时配置，绝不上命令行）。
+    json_body 不为 None 时 POST 发 JSON 体（Content-Type: application/json），
+    否则 POST 发空体（Content-Length: 0）。
     传输层失败（连不上代理/上游）抛 ProxyTransportError；
     上游 HTTP 状态原样返回，由调用方分发（403-CF、200-JSON 等）。"""
     full = url + "?" + urllib.parse.urlencode(params)
     headers = {"User-Agent": UA, "Origin": "https://perchance.org",
                "Referer": "https://perchance.org/ai-text-to-image-generator",
                "Accept": "application/json"}
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    else:
+        data = b"" if method == "POST" else None
     if proxy:
         u = urllib.parse.urlparse(proxy)
         if u.scheme in ("socks5", "socks5h"):
-            return _request_via_socks(method, full, headers, timeout, proxy)
+            return _request_via_socks(method, full, headers, timeout, proxy, data)
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        req = urllib.request.Request(full, data=b"" if method == "POST" else None,
+        req = urllib.request.Request(full, data=data,
                                      headers=headers, method=method)
         try:
             with opener.open(req, timeout=min(timeout, 30)) as resp:
@@ -146,7 +161,7 @@ def _request(method, url, params, timeout, proxy=None):
             return e.code, body, e.headers.get("Content-Type", "")
         except Exception as e:
             raise ProxyTransportError(f"代理请求失败: {type(e).__name__}: {str(e)[:200]}")
-    req = urllib.request.Request(full, data=b"" if method == "POST" else None,
+    req = urllib.request.Request(full, data=data,
                                  headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -161,11 +176,12 @@ def _request(method, url, params, timeout, proxy=None):
         raise ProxyTransportError(f"直连请求失败: {type(e).__name__}: {str(e)[:200]}")
 
 
-def _request_via_socks(method, url, headers, timeout, socks_url):
+def _request_via_socks(method, url, headers, timeout, socks_url, data=None):
     """经指定 SOCKS5 出口调用（本机 WARP 与池子 socks5 共用）。
     凭证与 URL 一律写 600 临时配置文件走 curl -K，绝不上命令行，用完即删。
-    POST 用 request="POST" + data=""（实测：无 data 时 curl 不发 Content-Length，
-    部分服务端会拒；data="" 时发 Content-Length: 0）。"""
+    POST 无 JSON 体时用 request="POST" + data=""（实测：无 data 时 curl 不发
+    Content-Length，部分服务端会拒；data="" 时发 Content-Length: 0）；
+    有 JSON 体时发该体（Content-Type 由 headers 带）。"""
     import subprocess
     import tempfile
     cap = min(timeout, 30)
@@ -179,7 +195,10 @@ def _request_via_socks(method, url, headers, timeout, socks_url):
                 f.write(f'header = "{k}: {v}"\n')
             if method == "POST":
                 f.write('request = "POST"\n')
-                f.write('data = ""\n')
+                if data:
+                    f.write('data = %s\n' % json.dumps(data.decode("utf-8")))
+                else:
+                    f.write('data = ""\n')
             f.write("silent = true\n")
             f.write(f"max-time = {cap}\n")
         out = subprocess.run(["curl", "-K", cfg, "-w", "\n%{http_code}"],
@@ -225,21 +244,28 @@ def _egress_candidates(preferred=None):
     return cands
 
 
-def _call_json(method, url, params, timeout, preferred=None):
+def _call_json(method, url, params, timeout, preferred=None, json_body=None):
     """带出口轮换的 JSON API 调用：返回 (parsed_dict, used_proxy)。
     preferred 出口先试，随后池代理/WARP/直连依次试，CF 403 与传输失败都换
     下一个出口；全部出口都拦时 502 明说需干净代理。
-    非 200 非 CF 的状态原样报。"""
+    HTTP 429（限流）不立刻报错：把它的 JSON 体原样返回，由调用方按
+    too_many_requests 等待重试；其它非 200 状态原样报。"""
     last_err = None
     for proxy in _egress_candidates(preferred=preferred):
         try:
-            status, body, _ctype = _request(method, url, params, timeout, proxy)
+            status, body, _ctype = _request(method, url, params, timeout, proxy,
+                                            json_body=json_body)
         except ProxyTransportError as e:
             last_err = str(e)
             continue
         if _is_cf_block(status, body):
             last_err = f"Cloudflare 403（出口 {proxy or '直连'} 被拦）"
             continue
+        if status == 429:
+            try:
+                return json.loads(body.decode("utf-8")), proxy
+            except Exception:
+                return {"status": "too_many_requests"}, proxy
         if status != 200:
             raise UpstreamError(status, f"上游服务错误 ({status}): {body[:300].decode('utf-8', 'ignore')}")
         try:
@@ -307,21 +333,31 @@ class PerchanceChannel:
         deadline = time.time() + self.timeout
         used_proxy = None
         while True:
+            # 页面实测格式（v16 抓包）：URL 只带 4 个参数，业务参数全放 JSON 体。
+            request_id = random.random()
+            cache_bust = random.random()
             params = {
+                "userKey": key,
+                "requestId": request_id,
+                "adAccessCode": "",
+                "__cacheBust": cache_bust,
+            }
+            body = {
                 "prompt": prompt,
                 "negativePrompt": negative_prompt or "",
-                "userKey": key,
-                "__cache_bust": random.random(),
                 "seed": seed_val,
                 "resolution": res,
-                "guidanceScale": 7.0,
+                "guidanceScale": 7,
                 "channel": "ai-text-to-image-generator",
                 "subChannel": "public",
-                "requestId": random.random(),
+                "userKey": key,
+                "adAccessCode": "",
+                "requestId": request_id,
             }
             # 排队重发时优先用上次成功的出口（它已证明没被 CF 拦）。
             data, used_proxy = _call_json("POST", BASE_URL + "/generate", params,
-                                          timeout=self.timeout, preferred=used_proxy)
+                                          timeout=self.timeout, preferred=used_proxy,
+                                          json_body=body)
             status = data.get("status")
             if status == "success":
                 image_id = data.get("imageId")
@@ -331,10 +367,17 @@ class PerchanceChannel:
             if status == "invalid_key":
                 raise UpstreamError(401, "perchance userKey 已失效：请重新从浏览器取 "
                                         "userKey 写入 data/perchance_userkey.txt 后重试。")
-            if status == "invalid_data":
-                raise UpstreamError(400, "perchance 拒绝请求参数（invalid_data）："
+            if status in ("invalid_data", "invalid_parameter"):
+                raise UpstreamError(400, f"perchance 拒绝请求参数（{status}）："
                                         "请检查提示词与分辨率是否在上游允许范围内。")
-            # queued / 其它：隔 4 秒重发（与 eeemoon 库一致）。
+            if status == "too_many_requests":
+                # 上游限流：等 15 秒再试（不立刻报错，排队本就是正常流程）。
+                if time.time() + 15 > deadline:
+                    raise UpstreamError(429, "perchance 上游限流（too_many_requests）："
+                                             "请稍后再试。")
+                time.sleep(15)
+                continue
+            # queued / waiting_for_prev_request_to_finish / 其它：隔 4 秒重发。
             if time.time() + POLL_INTERVAL_S > deadline:
                 raise UpstreamError(504, f"perchance 生成超时（>{self.timeout} 秒）："
                                          "上游一直在排队，未出图。")
