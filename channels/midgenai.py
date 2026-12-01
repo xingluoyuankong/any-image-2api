@@ -10,8 +10,9 @@
   请求体     {prompt, model, width, height, steps, num_steps, seed,
               reference_images?}
   返回       {image: <base64 或 data: 前缀或 URL>, blocked?, error?}
-  真实模型   sdxl_base（SDXL Base 1.0，默认 512x512，maxSteps 10）、
-             sdxl_lightning（SDXL Lightning，默认 1024x1024，maxSteps 8，
+  真实模型   flux2_klein（Flux.2 Klein 4B，默认 1024x1024，maxSteps 16）、
+             flux2_klein_cf（Flux.2 Klein CF，默认 1024x1024，maxSteps 16）、
+             flux1_schnell（Flux.1 Schnell，默认 1024x1024，maxSteps 4）、
              超快草稿）、flux2_klein（Flux.2 Klein 4B，默认 1024x1024，
              maxSteps 16，多图参考编辑，前端提示需登录，匿名可用性待
              API 实测确认，本适配器不假装它匿名一定能用）。
@@ -26,7 +27,7 @@
              只记录、不谎称它影响生成。
   旧模型名   midgen-v1 / midgen-flux / midgen-turbo 是旧 Worker 标签，
              2026-10-30 已从模型列表删除，不再假装它们是不同模型；
-             误传旧名时归一化落到默认 sdxl_base，不报错。
+             误传已下线旧名（sdxl_base / sdxl_lightning）时归一化原样返回，由调用方报 400 明说。
 
 凭证：原项目全文没有 Cookie、没有登录态字段，默认匿名即可。
 本适配器额外留一个可选口子：如果环境变量 MIDGENAI_COOKIE_FILE 指向
@@ -104,10 +105,10 @@ def extract_image(body):
 
 
 REAL_MODELS = {
-    "sdxl_base": {"label": "SDXL Base 1.0", "description": "High quality text-to-image",
-                  "default_width": 512, "default_height": 512, "max_steps": 10, "requires_login": False},
-    "sdxl_lightning": {"label": "SDXL Lightning", "description": "Ultra-fast, great for drafts",
-                       "default_width": 1024, "default_height": 1024, "max_steps": 8, "requires_login": False},
+    "flux2_klein_cf": {"label": "Flux.2 Klein CF", "description": "Flux.2 Klein CF variant (upstream-supported)",
+                       "default_width": 1024, "default_height": 1024, "max_steps": 16, "requires_login": True},
+    "flux1_schnell": {"label": "Flux.1 Schnell", "description": "Fast Flux.1 draft model (upstream-supported)",
+                      "default_width": 1024, "default_height": 1024, "max_steps": 4, "requires_login": False},
     "flux2_klein": {"label": "Flux.2 Klein 4B", "description": "Multi-reference generation & editing",
                     "default_width": 1024, "default_height": 1024, "max_steps": 16, "requires_login": True},
 }
@@ -125,21 +126,22 @@ SIZE_PRESETS = {
     "4:3": (1024, 768), "3:2": (1024, 682), "2:3": (682, 1024), "4:5": (800, 1000),
 }
 
-DEFAULT_MODEL = "sdxl_base"
+DEFAULT_MODEL = "flux2_klein"
 
 
 def normalize_model(model):
-    """上游前端 q() 的归一化：klein/flux2 -> klein，lightning -> lightning，其余 -> base。
-    旧 Worker 标签 midgen-v1/flux/turbo 已删（2026-10-30），不再单独映射，误传旧名也落到默认 base。"""
+    """归一化（2026-11-26 修订）：上游只支持 flux2_klein / flux2_klein_cf /
+    flux1_schnell。sdxl_base / sdxl_lightning 已被上游下线，误传时原样返回，
+    由调用方查 REAL_MODELS 后报 400 明说，不再静默落到已死模型。"""
     s = (model or "").strip().lower()
+    s = s.replace("midgenai/", "").replace("midgenai:", "").strip()
+    if "klein_cf" in s or s.endswith("_cf") or "klein-cf" in s:
+        return "flux2_klein_cf"
     if "klein" in s or "flux2" in s or "flux_2" in s:
         return "flux2_klein"
-    if "lightning" in s:
-        return "sdxl_lightning"
-    if "sdxl" in s or "base" in s:
-        return "sdxl_base"
-    return DEFAULT_MODEL
-
+    if "schnell" in s or "flux1" in s or "flux_1" in s:
+        return "flux1_schnell"
+    return s or "flux2_klein"
 
 def resolve_size(size=None, aspect_ratio=None, width=None, height=None, model=DEFAULT_MODEL):
     """返回 (width, height, label)。优先级：显式 width/height > size WxH > aspect_ratio 标签 > 模型默认。"""

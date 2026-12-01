@@ -69,7 +69,7 @@ function renderStudioModels(){
   }).join('');
   // 保留上次选择（仅当该选项仍可见且可用）；否则回默认 lightning，lightning 被滤掉则取第一个可见项
   const keep = cur && list.some(m => m.id === cur && (m.status || 'available') !== 'unavailable');
-  const want = keep ? cur : (list.some(m => m.id === 'midgenai/sdxl_lightning') ? 'midgenai/sdxl_lightning' : list[0].id);
+  const want = keep ? cur : (list.some(m => m.id === 'midgenai/flux2_klein') ? 'midgenai/flux2_klein' : list[0].id);
   sel.value = want;
   if(sel.value !== want && sel.options.length) sel.selectedIndex = 0;
 }
@@ -183,12 +183,12 @@ function renderConfig(){
     <pre>GET  ${origin}/v1/models
 POST ${origin}/v1/images/generations
   Header: Authorization: Bearer &lt;你的 API Key&gt;
-  Body: {"model":"midgenai/sdxl_lightning","prompt":"一只猫","aspect_ratio":"16:9"}
+  Body: {"model":"midgenai/flux2_klein","prompt":"一只猫","aspect_ratio":"16:9"}
   风格是参数不是模型：Body 里加 "style":"movie"（movie/cartoon/space/horror/nature），不给就是默认不拼，由上游按提示词语义决定
-  默认：不给 model 时走 midgenai/sdxl_lightning（sdxl_base 上游偶发 120 秒超时）；不给 size/aspect_ratio/steps/seed 时，尺寸按模型默认、steps 按模型上限、seed 0（随机）
+  默认：不给 model 时走 midgenai/flux2_klein（sdxl_base / sdxl_lightning 已被上游下线，2026-11-26）；不给 size/aspect_ratio/steps/seed 时，尺寸按模型默认、steps 按模型上限、seed 0（随机）
 
 POST ${origin}/v1/chat/completions
-  Body: {"model":"midgenai/sdxl_lightning","messages":[{"role":"user","content":"一只猫 --ar 16:9"}]}</pre>
+  Body: {"model":"midgenai/flux2_klein","messages":[{"role":"user","content":"一只猫 --ar 16:9"}]}</pre>
     <div class="notice">模型列表按渠道展示顺序排列：midgenai（3 个，仅文生图）、pollinations（2 个）、imagefree（文生图 z-image-turbo，图生图是另一模型 FireRed-Image-Edit、另一条编辑器流程，需 Turnstile，求解器超时拿不到 token）、freeforai（1 个）。同一渠道同一模型只列一次，统一 channel/model 形式，旧冒号/裸名调用仍兼容。风格走 style 参数。negative_prompt 仅记录，上游当前请求体不含它。状态是 2026-10-31 实测的静态评估，不是实时探活；recent 是近 500 条真实历史现算的成功数。</div>
     <div class="notice">稳定性：model 传 "auto" 时按速度依次兜底（pollinations/flux → lightning → imagefree → freeforai），首个成功即回，总预算 85 秒；不可用渠道直接 503（不再等 90 秒），传 allow_unavailable=true 可强制实测一次。pollinations 匿名 401 直接报错不重试（实测重试 25 次 0 次转成功，属常态拒绝非抖动，换 WARP 出口仍 401）；402 限流先试本机 WARP 出口（免等）、不通再按服务器 Retry after 自动等（最多 2 次、累计 ≤60 秒）；5xx 退避重试 5 次（隔 2/5/10/15 秒）。网关生成并发上限 32 路，等 30 秒拿不到位子就 503 明说。</div>
     <div class="notice warn">新增渠道：加 config/channels/&lt;名&gt;.json + channels/&lt;名&gt;.py（实现 generate），再在 main.py 的 do_generate 里加一条记录分支（模型名/尺寸/步数如何记入历史），最后把渠道名加进 CHANNEL_ORDER 决定它在列表里的位置；改完重启服务即生效。</div></div>`;

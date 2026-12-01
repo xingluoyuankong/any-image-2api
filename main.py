@@ -205,7 +205,7 @@ def ordered_channels():
 #   available  可用 / limited  可用但有限制（限流/排队/偶发失败）
 #   partial    部分可用（文生图可用，图生图受限）/ unavailable  已确认不可用
 CHANNEL_STATUS = {
-    "midgenai": ("available", "文生图可用；sdxl_base 上游偶发 120 秒超时，不给 model 时默认改走 lightning"),
+    "midgenai": ("available", "文生图可用；上游 2026-11-26 起只支持 flux2_klein / flux2_klein_cf / flux1_schnell，sdxl_base 与 sdxl_lightning 已删（上游 400 Unsupported model）；不给 model 时默认 flux2_klein"),
     "pollinations": ("limited", "flux 匿名 2026-10-31 晚起大多 401（重试 25 次 0 转成功，属常态拒绝）、偶尔通，换 WARP 出口仍 401、与 IP 无关；sana 走 legacy 正常；匿名另有 45 秒/IP 限流，402 先试本机 WARP 出口（免等）、不通再按 Retry after 自动等；无 key 时不能传 seed，klein 暂未列出"),
     "imagefree": ("partial", "文生图可用；图生图需 Turnstile，求解器超时拿不到 token"),
     "freeforai": ("available", "文生图可用，约 20 秒"),
@@ -232,7 +232,7 @@ class UpstreamError(Exception):
 # 所以最快的放第一——auto 典型耗时从 7 秒降到 1 秒内，失败时立刻落到下一个。
 AUTO_CANDIDATES = [
     ("pollinations", "pollinations/flux"),
-    ("midgenai", "midgenai/sdxl_lightning"),
+    ("midgenai", "midgenai/flux2_klein"),
     ("imagefree", "imagefree/z-image-turbo"),
     ("freeforai", "freeforai/flux-dev"),
 ]
@@ -287,7 +287,7 @@ def channel_from(model, explicit):
         if head.lower() in CHANNELS:
             return head.lower()
         return head
-    # 听风站风格：imagefree/default、midgenai/sdxl_base（斜杠前缀）
+    # 听风站风格：imagefree/default、midgenai/flux2_klein（斜杠前缀）
     if model and "/" in model:
         head = model.split("/", 1)[0].strip()
         if head.lower() in CHANNELS:
@@ -541,7 +541,7 @@ def models_list(channel_filter=None):
             kind = mid.get("kind", "model") if isinstance(mid, dict) else "model"
             upstream = mid.get("upstream_id", alias) if isinstance(mid, dict) else mid
             # 同一渠道同一模型只列一次，统一 channel/model 形式。
-            # 旧冒号形（midgenai:sdxl_base、imagefree:z-image-turbo）与裸名（sdxl_base、
+            # 旧冒号形（midgenai:flux2_klein、imagefree:z-image-turbo）与裸名（flux2_klein、
             # imagefree）调用时仍由 channel_from + 各适配器 normalize 兼容，不再进列表，
             # 列表里不再出现同一个 upstream_id 两次。
             if "/" in alias:
@@ -617,9 +617,16 @@ def do_generate(channel_name, model, prompt, body):
     注意 auto 的尝试是顺序的，同一 auto 调用同一时刻最多占 1 个位子。"""
     if not GENERATION_SEM.acquire(timeout=GENERATION_WAIT_S):
         raise UpstreamError(503, f"网关并发已满（32 路生成同时进行），请稍后重试。")
+    _imagefree_held = False
     try:
+        if channel_name == "imagefree":
+            if not IMAGEFREE_SEM.acquire(timeout=IMAGEFREE_WAIT_S):
+                raise UpstreamError(503, "imagefree 免费任务排队已满（单路串行，单张约 110 秒），请稍后重试。")
+            _imagefree_held = True
         return _do_generate_inner(channel_name, model, prompt, body)
     finally:
+        if _imagefree_held:
+            IMAGEFREE_SEM.release()
         GENERATION_SEM.release()
 
 
@@ -696,12 +703,12 @@ def _do_generate_inner(channel_name, model, prompt, body):
         # 并发安全：调用参数在这里用纯函数算出来，不读适配器上的共享 last_call
         #（上一版用 last_call 在并行时会被另一线程覆盖，lightning 会被记成 base）
         from channels.midgenai import REAL_MODELS, resolve_size, STYLE_PRESETS
-        # 稳定性：不给 model 时默认改走 lightning——sdxl_base 在 2026-10-30 晚基线
-        # 里上游 120.8 秒超时（AiError Request timeout），而 lightning 各轮都在 5-9 秒；
-        # 显式传 sdxl_base 仍走 base，不动显式调用。
-        # 注意：这里必须把 model 本身也改成 lightning 再往下传，否则适配器里
-        # normalize_model("") 又会落回 base，记录写 lightning、实际出 base。
-        upstream_model = "sdxl_lightning" if not (model or "").strip() else normalize_model(model)
+        # 默认模型（2026-11-26 修订）：上游已下线 sdxl_base / sdxl_lightning
+        #（400 Unsupported model），不给 model 时默认 flux2_klein；显式传已下线
+        # 模型时 normalize 原样返回，下面的 REAL_MODELS 成员检查会报 400 明说。
+        upstream_model = "flux2_klein" if not (model or "").strip() else normalize_model(model)
+        if upstream_model not in REAL_MODELS:
+            raise UpstreamError(400, f"模型 {model} 已被上游下线（上游 400 Unsupported model），可用模型：flux2_klein、flux2_klein_cf、flux1_schnell")
         model = upstream_model
         _info = REAL_MODELS[upstream_model]
         (width, height), _lbl = resolve_size(size=body.get("size"), aspect_ratio=ar,
@@ -899,7 +906,7 @@ class Handler(BaseHTTPRequestHandler):
                 m["recent"] = recent.get(m["channel"], {"attempts": 0, "success": 0, "last_status": "", "last_at": 0})
             self._send(200, {"object": "list", "data": data,
                              "channel_order": ordered_channels(),
-                             "defaults": {"model": "midgenai/sdxl_lightning", "size": "1024x1024",
+                             "defaults": {"model": "midgenai/flux2_klein", "size": "1024x1024",
                                           "steps": "服务端按模型上限钳制，不给 steps 就按上限",
                                           "seed": 0, "style": "auto（不拼风格后缀，由上游按 prompt 语义决定）",
                                           "auto": "model 传 \"auto\" 时按可用顺序依次兜底，首个成功即回，总预算 85 秒，不含不可用渠道",
@@ -1285,10 +1292,10 @@ class Handler(BaseHTTPRequestHandler):
                 md = md_prefix + b64 + ")"
                 chunks = [
                     {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": body.get("model") or "sdxl_base",
+                     "model": body.get("model") or "flux2_klein",
                      "choices": [{"index": 0, "delta": {"content": md}, "finish_reason": None}]},
                     {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": body.get("model") or "sdxl_base",
+                     "model": body.get("model") or "flux2_klein",
                      "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                 ]
                 sse = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks) + "data: [DONE]\n\n"
@@ -1296,7 +1303,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 # 流式拼 markdown：content 前缀 + b64 + 收尾，不先拼整条 markdown 大串
                 head = json.dumps({"id": rid, "object": "chat.completion", "created": int(time.time()),
-                                   "model": body.get("model") or "sdxl_base",
+                                   "model": body.get("model") or "flux2_klein",
                                    "choices": [{"index": 0, "message": {"role": "assistant", "content": ""},
                                                 "finish_reason": "stop"}]},
                                   ensure_ascii=False).encode("utf-8")
@@ -1323,6 +1330,13 @@ class Server(ThreadingHTTPServer):
 # 明说“并发已满请稍后重试”，而不是让所有人一起拖垮。
 GENERATION_SEM = threading.BoundedSemaphore(32)
 GENERATION_WAIT_S = 30
+
+# imagefree 免费任务是单 IP 维度的：上游 429 FREE_TASK_IP_ACTIVE 原文
+# "Too many free image tasks are currently running from your network"。
+# 本机所有 imagefree 任务走同一出口 IP，32 路齐发必撞上限。单路串行
+# （1 路）+ 排队等 300 秒（单张约 110 秒，可排约 2 张），排满才 503 明说。
+IMAGEFREE_SEM = threading.BoundedSemaphore(1)
+IMAGEFREE_WAIT_S = 300
 
 
 def main():
