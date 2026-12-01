@@ -336,9 +336,17 @@ class ImagefreeChannel:
             try:
                 # 求解超时放 180 秒：2026-12-01 实测 solver 给 imagefree 编辑器页出 token 用了 85.7 秒，
                 # 默认 90 秒太贴边，慢一次就误判求解失败。token 本身约 5 分钟有效，180 秒仍在其内。
-                token = solve_turnstile(BASE_URL + "/ai-photo-editor", SITEKEY, timeout=180)
+                # 内置 Camoufox 求解优先（本机浏览器），失败回落外部 cf-solver；浏览器走池子里
+                # 第一个代理（有的话），池空则直连。
+                _px = None
+                try:
+                    _px = ProxyRotator().next()
+                except Exception:
+                    _px = None
+                token = solve_turnstile(BASE_URL + "/ai-photo-editor", SITEKEY,
+                                        timeout=180, proxy=_px)
             except SolverNotConfigured:
-                raise UpstreamError(503, "imagefree 图生图需要 Turnstile token，服务器未配置求解器（cf_solver_key 文件缺失），文生图不受影响")
+                raise UpstreamError(503, "imagefree 图生图需要 Turnstile token，求解器未配置（内置 Camoufox 未安装且服务器上没有 cf_solver_key 文件），文生图不受影响")
             except Exception as e:
                 raise UpstreamError(502, f"Turnstile 求解失败: {str(e)[:300]}")
             ctype = "image/png"
