@@ -53,6 +53,9 @@ import json
 import os
 import random
 import re
+import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -114,6 +117,56 @@ def load_userkey():
             return f.read().strip()
     except Exception:
         return ""
+
+
+# key 自动获取：同一时刻只允许一个 harvest 在跑（多请求并发时排队等它，
+# 不各自起浏览器）；每次 generate 最多触发 2 次 harvest，避免死循环。
+_HARVEST_LOCK = threading.Lock()
+HARVEST_TIMEOUT_S = int(os.environ.get("PERCHANCE_HARVEST_TIMEOUT_S", "300"))
+HARVEST_MAX_PER_CALL = 2
+
+
+def _harvest_python():
+    """跑 harvest 脚本用的 python：优先网关自己的 venv（有 camoufox），
+    否则用当前解释器。"""
+    venv_py = "/opt/any-image-2api/venv/bin/python"
+    if os.path.isfile(venv_py) and os.access(venv_py, os.X_OK):
+        return venv_py
+    return sys.executable
+
+
+def refresh_userkey(timeout=None):
+    """调用时自动取 key（无头先，失败再有头 xvfb-run）。
+    成功返回新 key（已写进 key 文件），失败返回 ""。
+    加锁：并发请求只跑一个 harvest，其余的等它完成再读文件。"""
+    if os.environ.get("PERCHANCE_USER_KEY", "").strip():
+        return ""  # env 给了固定 key，不自动取
+    timeout = int(timeout or HARVEST_TIMEOUT_S)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "perchance_harvest.py")
+    if not os.path.isfile(script):
+        return ""
+    py = _harvest_python()
+    key_file = _key_file()
+    with _HARVEST_LOCK:
+        # 别的请求可能刚取完，先读一次，免得重复取。
+        k = load_userkey()
+        if k:
+            return k
+        for cmd in (
+            [py, script, key_file, "--mode", "headless", "--timeout", str(timeout)],
+            ["xvfb-run", "-a", py, script, key_file, "--mode", "headed",
+             "--timeout", str(timeout)],
+        ):
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=timeout + 30)
+            except Exception:
+                continue
+            if r.returncode == 0:
+                k = load_userkey()
+                if k:
+                    return k
+        return load_userkey()
 
 
 def _is_cf_block(status, body):
@@ -310,7 +363,7 @@ class PerchanceChannel:
         self.timeout = int((spec or {}).get("timeout") or 180)
 
     def credential_status(self):
-        return {"mode": "userkey-file", "userkey_present": bool(load_userkey())}
+        return {"mode": "userkey-auto", "userkey_present": bool(load_userkey())}
 
     def generate(self, prompt, aspect_ratio="1:1", steps=None, seed=0,
                  negative_prompt="", model=None, size=None, width=None,
@@ -319,19 +372,21 @@ class PerchanceChannel:
         if images:
             raise UpstreamError(400, "perchance 只支持文生图，不支持图生图（上游没有图片编辑端点）。")
         # style 暂不支持：风格表未接入，不假装映射；提示词原样透传。
+        # key 调用时自动取：文件里没有就现取一个（浏览器，无头先、有头兜底）。
         key = load_userkey()
         if not key:
+            key = refresh_userkey()
+        if not key:
             raise UpstreamError(
-                503, "perchance 需要 userKey，未配置：请在浏览器里打开 "
-                "https://perchance.org/ai-text-to-image-generator 生成一次，"
-                "从浏览器开发者工具的网络请求里找到 /verifyUser 响应中的 userKey，"
-                "写入网关 data/perchance_userkey.txt（600）后重试；"
-                "或等求解器拿到该页的 Turnstile sitekey 后自动获取。")
+                503, "perchance 需要 userKey，自动获取失败：浏览器取 key 未成功，"
+                "请稍后重试；若持续失败，请检查网关服务器上的 Camoufox 浏览器"
+                "与 Xvfb 是否正常。")
         res, _w, _h = size_for(aspect_ratio)
         # seed：网关 0 表示“未指定”，Perchance 里 -1 才是随机。
         seed_val = -1 if not seed else int(seed)
         deadline = time.time() + self.timeout
         used_proxy = None
+        harvests = 0
         while True:
             # 页面实测格式（v16 抓包）：URL 只带 4 个参数，业务参数全放 JSON 体。
             request_id = random.random()
@@ -365,8 +420,18 @@ class PerchanceChannel:
                     raise UpstreamError(502, "上游 success 但未返回 imageId")
                 return _download_image(image_id, timeout=self.timeout, egress=used_proxy)
             if status == "invalid_key":
-                raise UpstreamError(401, "perchance userKey 已失效：请重新从浏览器取 "
-                                        "userKey 写入 data/perchance_userkey.txt 后重试。")
+                # key 过期/失效：调用时自动重取一个，再继续跑（每轮最多 2 次）。
+                if harvests >= HARVEST_MAX_PER_CALL:
+                    raise UpstreamError(401, "perchance userKey 已失效，自动重取 "
+                                            f"{HARVEST_MAX_PER_CALL} 次仍失败，"
+                                            "请稍后重试。")
+                harvests += 1
+                new_key = refresh_userkey()
+                if not new_key:
+                    raise UpstreamError(401, "perchance userKey 已失效，自动重取失败，"
+                                            "请稍后重试。")
+                key = new_key
+                continue
             if status in ("invalid_data", "invalid_parameter"):
                 raise UpstreamError(400, f"perchance 拒绝请求参数（{status}）："
                                         "请检查提示词与分辨率是否在上游允许范围内。")

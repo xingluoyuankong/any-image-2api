@@ -101,8 +101,10 @@ check("download uses imageId", calls[2]["params"].get("imageId") == "abc123")
 check("queued retry slept ~4s", 3.5 <= time.time() - t0 <= 6.0, f"{time.time() - t0:.1f}s")
 
 # --- C) invalid_key ---
+# 默认：自动取 key 失败（浏览器没起），invalid_key 直接 401。
 print("C) invalid_key fail-fast")
 calls = []
+mod.refresh_userkey = lambda timeout=None: ""
 mod._request = fake_request_factory([
     ("/generate", 200, json.dumps({"status": "invalid_key"}).encode()),
 ], calls)
@@ -153,19 +155,80 @@ except mod.UpstreamError as e:
     check("status 429", e.status == 429, f"got {e.status}")
 check("1 call only", len(calls) == 1)
 
-# --- E) no userKey ---
+# --- E) no userKey (auto-refresh fails) ---
 print("E) no userKey")
 calls = []
 mod.load_userkey = lambda: ""
+mod.refresh_userkey = lambda timeout=None: ""
 mod._request = fake_request_factory([], calls)
 try:
     make_ch().generate("a cat")
     check("raises", False)
 except mod.UpstreamError as e:
     check("status 503", e.status == 503, f"got {e.status}")
-    check("message names the key file", "perchance_userkey.txt" in e.message)
+    check("message names auto-fetch", "自动" in e.message)
 check("0 HTTP calls", len(calls) == 0)
 mod.load_userkey = lambda: "test-key"
+mod.refresh_userkey = lambda timeout=None: "test-key"
+
+# --- E2) no userKey, auto-refresh succeeds -> generation proceeds ---
+print("E2) no userKey, auto-refresh ok")
+calls = []
+mod.load_userkey = lambda: ""
+mod.refresh_userkey = lambda timeout=None: "fresh-key"
+mod._egress_candidates = lambda preferred=None: [None]
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "k1",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], calls)
+out = make_ch().generate("a cat", aspect_ratio="1:1", seed=0)
+check("returns b64", out == base64.b64encode(PNG).decode())
+check("generate used the fresh key",
+      calls[0]["params"].get("userKey") == "fresh-key")
+mod.load_userkey = lambda: "test-key"
+
+# --- E3) invalid_key -> auto-refresh -> retry -> success ---
+print("E3) invalid_key auto-refresh retry")
+calls = []
+keys_seen = []
+_fake = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "invalid_key"}).encode()),
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "k2",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], calls)
+
+def spy3(method, url, params, timeout, proxy=None, json_body=None):
+    if "/generate" in url:
+        keys_seen.append(params.get("userKey"))
+    return _fake(method, url, params, timeout, proxy, json_body)
+
+mod._request = spy3
+mod.refresh_userkey = lambda timeout=None: "refreshed-key"
+mod.load_userkey = lambda: "test-key"
+out = make_ch().generate("a cat", aspect_ratio="1:1", seed=0)
+check("returns b64 after refresh", out == base64.b64encode(PNG).decode())
+check("second generate used refreshed key",
+      len(keys_seen) == 2 and keys_seen[1] == "refreshed-key",
+      f"got {keys_seen}")
+mod.load_userkey = lambda: "test-key"
+mod.refresh_userkey = lambda timeout=None: "test-key"
+
+# --- E4) invalid_key + auto-refresh fails -> 401 ---
+print("E4) invalid_key, refresh fails")
+calls = []
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "invalid_key"}).encode()),
+], calls)
+mod.refresh_userkey = lambda timeout=None: ""
+try:
+    make_ch().generate("a cat")
+    check("raises", False)
+except mod.UpstreamError as e:
+    check("status 401", e.status == 401, f"got {e.status}")
+check("1 generate call", len(calls) == 1)
+mod.refresh_userkey = lambda timeout=None: "test-key"
 
 # --- F) images input ---
 print("F) images input rejected")
