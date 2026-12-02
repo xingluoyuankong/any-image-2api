@@ -145,11 +145,14 @@ HARVEST_TIMEOUT_S = int(os.environ.get("PERCHANCE_HARVEST_TIMEOUT_S", "300"))
 HARVEST_MAX_PER_CALL = 2
 
 # 并发生图（爸爸令，2026-12-02 纠正）：要的是“不同提示词同时生成不同图片”，
-# 不是同一个提示词生成多张。默认 1 是错的——它把不同提示词也排成了串行。
-# 上游按 userKey 串行，所以每个并发位必须用自己独立的 key：slot 0 用老的
-# data/perchance_userkey.txt，slot i 用 data/perchance_userkey_slot<i>.txt。
-# 并发位 = PERCHANCE_MAX_CONCURRENT（默认 3），每个位一个 key 文件 + 一个
-# harvest 锁；位不够时新请求在网关里排队等位，不去上游空转。
+# 并发模型（爸爸令，钉死）：每次调用只生成 1 张图，默认 1，不可改。
+# 并发不是单次调用生成多张——那又慢又没必要。并发是指多个用户同时多次
+# 调用：每次调用带一个不同的提示词、占一个并发位、用一个独立的 key，
+# 多个调用并行生成、互不阻塞。上游按 userKey 串行，所以每个并发位必须
+# 用自己独立的 key：slot 0 用老的 data/perchance_userkey.txt，
+# slot i 用 data/perchance_userkey_slot<i>.txt。
+# 并发位 = PERCHANCE_MAX_CONCURRENT（默认 3），每个位一个 key 文件；
+# 位不够时新请求在网关里排队等位，不去上游空转。
 PERCHANCE_MAX_CONCURRENT = int(os.environ.get("PERCHANCE_MAX_CONCURRENT", "3"))
 _MAX_SLOTS = max(1, PERCHANCE_MAX_CONCURRENT)
 # 可用并发位的队列（放 slot 编号）；generate() 取一个位，用完还回去。
@@ -589,7 +592,8 @@ class PerchanceChannel:
                  **kw):
         if images:
             raise UpstreamError(400, "perchance 只支持文生图，不支持图生图（上游没有图片编辑端点）。")
-        # 并发生图：取一个并发位（每个位有自己独立的 key，不同提示词互不阻塞）。
+        # 每次调用只生成 1 张图。并发是指多个用户同时调用：本次调用取一个
+        # 并发位（每个位有自己独立的 key，不同提示词互不阻塞），生成完还回。
         # 位不够时在网关里排队等位（最多等一个生成超时），不等到就 503。
         try:
             slot = _slot_queue().get(timeout=self.timeout)

@@ -1160,6 +1160,17 @@ class Handler(BaseHTTPRequestHandler):
             if ch_name not in CHANNELS:
                 self._err(400, f"未知渠道: {ch_name}")
                 return
+            # 每次调用只生成 1 张图（爸爸令，默认 1）：要多张请多次提交 async，
+            # 多次提交才是并发（每个提交占一个并发位、用一个独立 key，并行生成）。
+            _n = body.get("n", 1)
+            try:
+                _n = int(_n)
+            except Exception:
+                _n = 1
+            if _n != 1:
+                self._err(400, "每次调用只生成 1 张图（n 只能是 1）；需要多张图请多次提交，"
+                               "多次提交会并行生成（每个提交占一个并发位、用一个独立 key）。")
+                return
             status, status_note = channel_status(ch_name)
             if status == "unavailable" and not body.get("allow_unavailable"):
                 self._err(503, f"渠道 {ch_name} 当前不可用：{status_note}。请换可用渠道，或传 allow_unavailable=true 强制实测一次。")
@@ -1207,6 +1218,19 @@ class Handler(BaseHTTPRequestHandler):
                 ch_name = channel_from(body.get("model"), body.get("channel"))
                 if ch_name not in CHANNELS:
                     self._err(400, f"未知渠道: {ch_name}")
+                    return
+                # 每次调用只生成 1 张图（爸爸令，默认 1）：perchance 不支持单次调用
+                # 生成多张；要多张请多次调用——多次调用才是并发（多个用户同时调、
+                # 多个提示词、每个调用占一个并发位、用一个独立 key，并行生成）。
+                # 单次调用并发生成多张又慢又没必要，不做。
+                _n = body.get("n", 1)
+                try:
+                    _n = int(_n)
+                except Exception:
+                    _n = 1
+                if _n != 1:
+                    self._err(400, "每次调用只生成 1 张图（n 只能是 1）；需要多张图请多次调用，"
+                                   "多次调用会并行生成（每个调用占一个并发位、用一个独立 key）。")
                     return
                 try:
                     job_id, b64, dt, ar, mime, _last = do_generate(ch_name, body.get("model"), prompt, body)

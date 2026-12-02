@@ -115,6 +115,18 @@ def _harvest_once(headless, timeout_ms=TOTAL_MS):
         page.wait_for_timeout(3000)
         # 成人内容提示自动允许（embed 里的同意按钮也点掉）。
         _auto_allow_adult(page, embed)
+        # 爸爸令：默认只生成 1 张。网站 "How many?" 默认是 4，取 key 时点生成
+        # 会白白生成 4 张；先把它改成 1，只生 1 张就够触发验证拿 key。
+        try:
+            embed.evaluate(
+                "() => { const sels = Array.from(document.querySelectorAll('select')); "
+                "for (const s of sels) { "
+                "  const opts = Array.from(s.options).map(o => o.text); "
+                "  if (opts.includes('1') && opts.includes('4')) { "
+                "    s.value = '1'; s.dispatchEvent(new Event('change', {bubbles: true})); "
+                "    return s.value; } } return null; }")
+        except Exception:
+            pass
         # 鼠标移到生成按钮附近（给 Turnstile 行为信号），再 JS 点生成。
         try:
             btn = embed.locator("#generateButtonEl")

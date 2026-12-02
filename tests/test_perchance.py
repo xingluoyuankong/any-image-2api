@@ -478,5 +478,31 @@ check("slot returned to pool, third generation works",
 mod.load_userkey = lambda slot=0: "test-key"
 mod.optimize_prompt = lambda prompt, timeout=None: ""
 
+# --- L) 每次调用只生成 1 张图（爸爸令，默认 1） ---
+print("L) one image per call")
+# L1: generate() 返回单个 b64 字符串（1 张图），不是列表。
+mod._SLOT_QUEUE = None
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "l1",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], [])
+out = make_ch().generate("a single prompt", aspect_ratio="1:1", seed=0,
+                         enhance_prompt=False)
+check("generate() returns a single b64 string (one image)",
+      isinstance(out, str) and out == base64.b64encode(PNG).decode())
+# L2: 即使传了 n=3，适配器也只生成 1 张图（多张请多次调用；网关层 main.py
+# 会对 n!=1 直接回 400，这里只验适配器本身不按 n 循环生成）。
+mod._SLOT_QUEUE = None
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "l2",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], [])
+out = make_ch().generate("a single prompt", aspect_ratio="1:1", seed=0,
+                         enhance_prompt=False, n=3)
+check("generate() ignores n and still returns one image",
+      isinstance(out, str) and out == base64.b64encode(PNG).decode())
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
