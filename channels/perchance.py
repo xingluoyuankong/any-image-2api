@@ -22,8 +22,16 @@
   华为取的 key 在 AWS 调回 invalid_key，AWS 本地取的 key 在 AWS 调
   通过）。所以 key 必须在网关本机（AWS）取，见 harvest 脚本。
 - createTicket 不在基本生成流程里，不发。
-- 上游模型名未公开（第三方称 SD 系），不编造模型名；模型列表只列一个
-  perchance/image，风格参数暂不支持（风格表未接入，不假装映射）。
+- 上游模型（2026-12-02 指纹实测 + 第三方交叉验证）：插件页自称 Stable
+  Diffusion，但实测文字渲染极强——"WELCOME TO THE GARDEN"、"OPEN 24
+  HOURS"、"HELLO" 三组多词文本全部一字不差，SD 1.5/SDXL 根本做不到；
+  第三方（mybabes.ai 2026-11-04 文）称 2025 年 5 月后后端换成 FLUX.1
+  系，社区确认为 Chroma（FLUX.1 schnell 微调，8.9B 参数，Apache 2.0），
+  2026 年 5-6 月开发者又做了成本原因的 "emergency downgrade"，9 月底
+  还在修。结论：生图模型是 **FLUX.1 系（社区确认 Chroma）**，不是
+  SDXL；但开发者从未官方点名，且做过降级，名字以“FLUX.1 系”为准，
+  不写死某个 checkpoint。文本优化模型是 DeepSeek-R1-0528（页面实测
+  tokenizer.json，第一方证据），那是文本服务的模型，不是生图模型。
 
 出口现状（2026-12-01 实测，决定性）：
 - AWS 直连、WARP（两个出口 IP）、沙箱出口调 generate 与 verifyUser 全回
@@ -39,8 +47,10 @@
 提示词、不做内容过滤。maybeNsfw 标志由上游返回，网关不记录、不拦截。
 
 userKey（凭证）：
-- 环境变量 PERCHANCE_USER_KEY 优先，否则 data/perchance_userkey.txt
-  （600，每次调用现读，不用重启；文件不存在 = 未配置）。
+- 环境变量 PERCHANCE_USER_KEY 优先（所有并发位共用），否则按 slot 读 key
+  文件：slot 0 是 data/perchance_userkey.txt，slot i 是
+  data/perchance_userkey_slot<i>.txt（600，每次调用现读，不用重启）。
+  每个并发位用自己独立的 key，不同提示词才能同时生成（上游按 key 串行）。
 - 缺 key 时 503 明说文件路径与手工取 key 的办法；invalid_key 时 401
   直报，不静默重试、不自动删文件。
 - key 值只在内存里拼参数，绝不进日志、绝不进 /api/* 的任何返回；
@@ -51,6 +61,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import random
 import re
 import subprocess
@@ -102,18 +113,23 @@ class ProxyTransportError(Exception):
     pass
 
 
-def _key_file():
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "data", "perchance_userkey.txt")
+def _key_file(slot=0):
+    """slot 的 key 文件：slot 0 是老的 data/perchance_userkey.txt，
+    其余 slot 是 data/perchance_userkey_slot<i>.txt。"""
+    base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "data")
+    if slot == 0:
+        return os.path.join(base, "perchance_userkey.txt")
+    return os.path.join(base, "perchance_userkey_slot%d.txt" % slot)
 
 
-def load_userkey():
-    """env 优先，否则 data/perchance_userkey.txt（现读）；缺失返回 ""。"""
+def load_userkey(slot=0):
+    """slot 的 key：env 优先（所有 slot 共用），否则读该 slot 的 key 文件。"""
     k = os.environ.get("PERCHANCE_USER_KEY", "").strip()
     if k:
         return k
     try:
-        with open(_key_file(), encoding="utf-8") as f:
+        with open(_key_file(slot), encoding="utf-8") as f:
             return f.read().strip()
     except Exception:
         return ""
@@ -121,15 +137,36 @@ def load_userkey():
 
 # key 自动获取：同一时刻只允许一个 harvest 在跑（多请求并发时排队等它，
 # 不各自起浏览器）；每次 generate 最多触发 2 次 harvest，避免死循环。
+# 注意：harvest 串行是为了省内存（Camoufox 浏览器很重），但生图本身是
+# 并行的——每个并发位用自己独立的 key（见下方的 key 池），上游按 key 串行，
+# 不同 key 互不阻塞，所以不同提示词可以同时生成。
 _HARVEST_LOCK = threading.Lock()
 HARVEST_TIMEOUT_S = int(os.environ.get("PERCHANCE_HARVEST_TIMEOUT_S", "300"))
 HARVEST_MAX_PER_CALL = 2
 
-# 并发生图：上游按 userKey 串行（同时调两个会回 waiting_for_prev_request_
-# to_finish，白白轮询），所以网关侧用信号量把 perchance 生图排成队，
-# 并发请求在网关里等轮次，不去上游空转。默认 1（串行），可调大。
-PERCHANCE_MAX_CONCURRENT = int(os.environ.get("PERCHANCE_MAX_CONCURRENT", "1"))
-_GENERATION_SEM = threading.BoundedSemaphore(max(1, PERCHANCE_MAX_CONCURRENT))
+# 并发生图（爸爸令，2026-12-02 纠正）：要的是“不同提示词同时生成不同图片”，
+# 不是同一个提示词生成多张。默认 1 是错的——它把不同提示词也排成了串行。
+# 上游按 userKey 串行，所以每个并发位必须用自己独立的 key：slot 0 用老的
+# data/perchance_userkey.txt，slot i 用 data/perchance_userkey_slot<i>.txt。
+# 并发位 = PERCHANCE_MAX_CONCURRENT（默认 3），每个位一个 key 文件 + 一个
+# harvest 锁；位不够时新请求在网关里排队等位，不去上游空转。
+PERCHANCE_MAX_CONCURRENT = int(os.environ.get("PERCHANCE_MAX_CONCURRENT", "3"))
+_MAX_SLOTS = max(1, PERCHANCE_MAX_CONCURRENT)
+# 可用并发位的队列（放 slot 编号）；generate() 取一个位，用完还回去。
+_SLOT_QUEUE = None
+_SLOT_QUEUE_LOCK = threading.Lock()
+
+
+def _slot_queue():
+    """并发位队列（懒建，建好后 slot 数固定）。"""
+    global _SLOT_QUEUE
+    with _SLOT_QUEUE_LOCK:
+        if _SLOT_QUEUE is None:
+            q = queue.Queue()
+            for i in range(_MAX_SLOTS):
+                q.put(i)
+            _SLOT_QUEUE = q
+        return _SLOT_QUEUE
 
 
 def _harvest_python():
@@ -141,10 +178,11 @@ def _harvest_python():
     return sys.executable
 
 
-def refresh_userkey(timeout=None):
-    """调用时自动取 key（只用无头浏览器，爸爸令）。
-    成功返回新 key（已写进 key 文件），失败返回 ""。
-    加锁：并发请求只跑一个 harvest，其余的等它完成再读文件。"""
+def refresh_userkey(slot=0, timeout=None):
+    """调用时自动取 key（只用无头浏览器，爸爸令），取进该 slot 的 key 文件。
+    成功返回新 key（已写进 slot 的 key 文件），失败返回 ""。
+    加锁：并发请求只跑一个 harvest，其余的等它完成再读文件。
+    注意：如果 env 给了固定 key，所有 slot 共用它，不自动取（返回 ""）。"""
     if os.environ.get("PERCHANCE_USER_KEY", "").strip():
         return ""  # env 给了固定 key，不自动取
     timeout = int(timeout or HARVEST_TIMEOUT_S)
@@ -153,10 +191,10 @@ def refresh_userkey(timeout=None):
     if not os.path.isfile(script):
         return ""
     py = _harvest_python()
-    key_file = _key_file()
+    key_file = _key_file(slot)
     with _HARVEST_LOCK:
         # 别的请求可能刚取完，先读一次，免得重复取。
-        k = load_userkey()
+        k = load_userkey(slot)
         if k:
             return k
         try:
@@ -165,12 +203,12 @@ def refresh_userkey(timeout=None):
                  "--timeout", str(timeout)],
                 capture_output=True, timeout=timeout + 30)
         except Exception:
-            return load_userkey()
+            return load_userkey(slot)
         if r.returncode == 0:
-            k = load_userkey()
+            k = load_userkey(slot)
             if k:
                 return k
-        return load_userkey()
+        return load_userkey(slot)
 
 
 TEXT_BASE_URL = "https://text-generation.perchance.org/api"
@@ -551,23 +589,24 @@ class PerchanceChannel:
                  **kw):
         if images:
             raise UpstreamError(400, "perchance 只支持文生图，不支持图生图（上游没有图片编辑端点）。")
-        # 并发生图排队：先占一个 perchance 名额（默认串行），占不到就 503，
-        # 不让并发请求都去上游空转轮询。
-        acquired = _GENERATION_SEM.acquire(timeout=self.timeout)
-        if not acquired:
+        # 并发生图：取一个并发位（每个位有自己独立的 key，不同提示词互不阻塞）。
+        # 位不够时在网关里排队等位（最多等一个生成超时），不等到就 503。
+        try:
+            slot = _slot_queue().get(timeout=self.timeout)
+        except queue.Empty:
             raise UpstreamError(503, "perchance 并发生图排队超时：前面还有请求在跑，"
                                     "请稍后重试。")
         try:
             return self._generate_inner(
                 prompt, aspect_ratio, steps, seed, negative_prompt, model,
-                size, width, height, style, enhance_prompt, images, **kw)
+                size, width, height, style, enhance_prompt, images, slot, **kw)
         finally:
-            _GENERATION_SEM.release()
+            _slot_queue().put(slot)
 
     def _generate_inner(self, prompt, aspect_ratio="1:1", steps=None, seed=0,
                         negative_prompt="", model=None, size=None, width=None,
                         height=None, style=None, enhance_prompt=False, images=None,
-                        **kw):
+                        slot=0, **kw):
         # style 暂不支持：风格表未接入，不假装映射；提示词原样透传。
         # 提示词优化（爸爸令，默认开）：先用 perchance 内置的 🧠 提示词优化
         # （文本服务 DeepSeek-R1）把提示词扩写成完整描述，再拿它去生图。
@@ -582,11 +621,10 @@ class PerchanceChannel:
             opt = optimize_prompt(prompt)
             if opt:
                 prompt = opt
-        # key 调用时自动取：文件里没有就现取一个（浏览器，无头）。
-        # key 调用时自动取：文件里没有就现取一个（浏览器，无头先、有头兜底）。
-        key = load_userkey()
+        # key 调用时自动取：该 slot 的文件里没有就现取一个（浏览器，无头）。
+        key = load_userkey(slot)
         if not key:
-            key = refresh_userkey()
+            key = refresh_userkey(slot)
         if not key:
             raise UpstreamError(
                 503, "perchance 需要 userKey，自动获取失败：浏览器取 key 未成功，"
@@ -637,7 +675,7 @@ class PerchanceChannel:
                                             f"{HARVEST_MAX_PER_CALL} 次仍失败，"
                                             "请稍后重试。")
                 harvests += 1
-                new_key = refresh_userkey()
+                new_key = refresh_userkey(slot)
                 if not new_key:
                     raise UpstreamError(401, "perchance userKey 已失效，自动重取失败，"
                                             "请稍后重试。")

@@ -78,7 +78,7 @@ check("unknown -> 512x512", mod.size_for("21:9") == ("512x512", 512, 512))
 # --- B) queued -> success -> download ---
 print("B) generate success path")
 calls = []
-mod.load_userkey = lambda: "test-key"
+mod.load_userkey = lambda slot=0: "test-key"
 mod._egress_candidates = lambda preferred=None: [None]
 mod._request = fake_request_factory([
     ("/generate", 200, json.dumps({"status": "queued"}).encode()),
@@ -107,7 +107,7 @@ check("queued retry slept ~4s", 3.5 <= time.time() - t0 <= 6.0, f"{time.time() -
 # 默认：自动取 key 失败（浏览器没起），invalid_key 直接 401。
 print("C) invalid_key fail-fast")
 calls = []
-mod.refresh_userkey = lambda timeout=None: ""
+mod.refresh_userkey = lambda slot=0, timeout=None: ""
 mod._request = fake_request_factory([
     ("/generate", 200, json.dumps({"status": "invalid_key"}).encode()),
 ], calls)
@@ -161,8 +161,8 @@ check("1 call only", len(calls) == 1)
 # --- E) no userKey (auto-refresh fails) ---
 print("E) no userKey")
 calls = []
-mod.load_userkey = lambda: ""
-mod.refresh_userkey = lambda timeout=None: ""
+mod.load_userkey = lambda slot=0: ""
+mod.refresh_userkey = lambda slot=0, timeout=None: ""
 mod._request = fake_request_factory([], calls)
 try:
     make_ch().generate("a cat")
@@ -171,14 +171,14 @@ except mod.UpstreamError as e:
     check("status 503", e.status == 503, f"got {e.status}")
     check("message names auto-fetch", "自动" in e.message)
 check("0 HTTP calls", len(calls) == 0)
-mod.load_userkey = lambda: "test-key"
-mod.refresh_userkey = lambda timeout=None: "test-key"
+mod.load_userkey = lambda slot=0: "test-key"
+mod.refresh_userkey = lambda slot=0, timeout=None: "test-key"
 
 # --- E2) no userKey, auto-refresh succeeds -> generation proceeds ---
 print("E2) no userKey, auto-refresh ok")
 calls = []
-mod.load_userkey = lambda: ""
-mod.refresh_userkey = lambda timeout=None: "fresh-key"
+mod.load_userkey = lambda slot=0: ""
+mod.refresh_userkey = lambda slot=0, timeout=None: "fresh-key"
 mod._egress_candidates = lambda preferred=None: [None]
 mod._request = fake_request_factory([
     ("/generate", 200, json.dumps({"status": "success", "imageId": "k1",
@@ -189,7 +189,7 @@ out = make_ch().generate("a cat", aspect_ratio="1:1", seed=0)
 check("returns b64", out == base64.b64encode(PNG).decode())
 check("generate used the fresh key",
       calls[0]["params"].get("userKey") == "fresh-key")
-mod.load_userkey = lambda: "test-key"
+mod.load_userkey = lambda slot=0: "test-key"
 
 # --- E3) invalid_key -> auto-refresh -> retry -> success ---
 print("E3) invalid_key auto-refresh retry")
@@ -208,15 +208,15 @@ def spy3(method, url, params, timeout, proxy=None, json_body=None):
     return _fake(method, url, params, timeout, proxy, json_body)
 
 mod._request = spy3
-mod.refresh_userkey = lambda timeout=None: "refreshed-key"
-mod.load_userkey = lambda: "test-key"
+mod.refresh_userkey = lambda slot=0, timeout=None: "refreshed-key"
+mod.load_userkey = lambda slot=0: "test-key"
 out = make_ch().generate("a cat", aspect_ratio="1:1", seed=0)
 check("returns b64 after refresh", out == base64.b64encode(PNG).decode())
 check("second generate used refreshed key",
       len(keys_seen) == 2 and keys_seen[1] == "refreshed-key",
       f"got {keys_seen}")
-mod.load_userkey = lambda: "test-key"
-mod.refresh_userkey = lambda timeout=None: "test-key"
+mod.load_userkey = lambda slot=0: "test-key"
+mod.refresh_userkey = lambda slot=0, timeout=None: "test-key"
 
 # --- E4) invalid_key + auto-refresh fails -> 401 ---
 print("E4) invalid_key, refresh fails")
@@ -224,14 +224,14 @@ calls = []
 mod._request = fake_request_factory([
     ("/generate", 200, json.dumps({"status": "invalid_key"}).encode()),
 ], calls)
-mod.refresh_userkey = lambda timeout=None: ""
+mod.refresh_userkey = lambda slot=0, timeout=None: ""
 try:
     make_ch().generate("a cat")
     check("raises", False)
 except mod.UpstreamError as e:
     check("status 401", e.status == 401, f"got {e.status}")
 check("1 generate call", len(calls) == 1)
-mod.refresh_userkey = lambda timeout=None: "test-key"
+mod.refresh_userkey = lambda slot=0, timeout=None: "test-key"
 
 # --- F) images input ---
 print("F) images input rejected")
@@ -404,6 +404,79 @@ finally:
     _sp.run = _real_run
     mod._optimize_prompt_http = _real_http
     mod.optimize_prompt = lambda prompt, timeout=None: ""
+
+# --- K) multi-key concurrency: different prompts, different keys ---
+print("K) multi-key concurrency")
+# K1: slot key files
+check("slot 0 file is perchance_userkey.txt",
+      os.path.basename(mod._key_file(0)) == "perchance_userkey.txt")
+check("slot 1 file is perchance_userkey_slot1.txt",
+      os.path.basename(mod._key_file(1)) == "perchance_userkey_slot1.txt")
+check("slot 2 file is perchance_userkey_slot2.txt",
+      os.path.basename(mod._key_file(2)) == "perchance_userkey_slot2.txt")
+# K2: two concurrent generations use DIFFERENT keys (different slots).
+# Stub load_userkey per slot; _request records the userKey each call used.
+# Use the real slot queue (reset it so both slots are free).
+mod._SLOT_QUEUE = None
+_keys_by_slot = {0: "key-slot-0", 1: "key-slot-1", 2: "key-slot-2"}
+mod.load_userkey = lambda slot=0: _keys_by_slot.get(slot, "")
+mod.refresh_userkey = lambda slot=0, timeout=None: _keys_by_slot.get(slot, "")
+mod.optimize_prompt = lambda prompt, timeout=None: ""
+mod._egress_candidates = lambda preferred=None: [None]
+_used_keys = []
+_used_lock = threading.Lock()
+
+def _concurrent_fake(method, url, params, timeout, proxy=None, json_body=None):
+    if "/generate" in url:
+        with _used_lock:
+            _used_keys.append(params.get("userKey"))
+        # 模拟上游生成耗时，让两个请求真的重叠
+        time.sleep(0.5)
+        return 200, json.dumps({"status": "success", "imageId": "k-" + str(params.get("userKey")),
+                                 "fileExtension": "png"}).encode(), "application/json"
+    if "/downloadTemporaryImage" in url:
+        return 200, PNG, "image/png"
+    raise AssertionError(f"unexpected url {url}")
+
+mod._request = _concurrent_fake
+results = {}
+errors = {}
+
+def _run_gen(name, prompt):
+    try:
+        results[name] = make_ch().generate(prompt, aspect_ratio="1:1", seed=0,
+                                           enhance_prompt=False)
+    except Exception as e:
+        errors[name] = e
+
+t0 = time.time()
+th1 = threading.Thread(target=_run_gen, args=("a", "a red apple"))
+th2 = threading.Thread(target=_run_gen, args=("b", "a blue cat"))
+th1.start()
+th2.start()
+th1.join(timeout=30)
+th2.join(timeout=30)
+check("both concurrent generations succeeded",
+      "a" in results and "b" in results, f"errors={errors}")
+check("two generations used two DIFFERENT keys",
+      len(set(_used_keys)) == 2, f"used keys={_used_keys}")
+check("concurrent run overlapped (faster than 2x serial)",
+      time.time() - t0 < 1.8, f"{time.time() - t0:.1f}s")
+# K3: slot queue hands back slots (a third generation after both finish works).
+mod._SLOT_QUEUE = None
+mod.load_userkey = lambda slot=0: "test-key"
+mod.refresh_userkey = lambda slot=0, timeout=None: "test-key"
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "k3",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], [])
+out = make_ch().generate("a third prompt", aspect_ratio="1:1", seed=0,
+                         enhance_prompt=False)
+check("slot returned to pool, third generation works",
+      out == base64.b64encode(PNG).decode())
+mod.load_userkey = lambda slot=0: "test-key"
+mod.optimize_prompt = lambda prompt, timeout=None: ""
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

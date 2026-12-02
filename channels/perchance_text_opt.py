@@ -13,6 +13,33 @@ import sys
 
 BRAIN = "\U0001F9E0"
 PAGE_URL = "https://perchance.org/ai-text-to-image-generator"
+# 成人内容提示自动允许（爸爸令，2026-12-02）：页面若弹出任何关于成人内容
+# 的生成/展示/回传提示，一律自动允许。
+ADULT_ALLOW_WORDS = ("allow", "accept", "continue", "agree", "i understand",
+                     "yes", "enter", "confirm", "got it", "ok")
+
+
+def _auto_allow_adult(page, embed=None):
+    """给页面挂 JS 对话框自动接受，并点掉可见的成人内容同意按钮。"""
+    try:
+        page.on("dialog", lambda d: d.accept())
+    except Exception:
+        pass
+    for frame in [page] + ([embed] if embed is not None else []):
+        try:
+            frame.evaluate(
+                """(words) => {
+                    for (const b of document.querySelectorAll('button, a, [role=button]')) {
+                        const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+                        if (!t) continue;
+                        if (words.some(w => t === w || t.startsWith(w + ' ') || t.includes(' ' + w))) {
+                            try { b.click(); } catch (e) {}
+                        }
+                    }
+                    return true;
+                }""", list(ADULT_ALLOW_WORDS))
+        except Exception:
+            pass
 
 
 def _parse_stream(body):
@@ -53,8 +80,11 @@ def _optimize_once(prompt, timeout_s=300):
         ctx = browser.new_context(viewport={"width": 1280, "height": 900})
         ctx.on("response", on_resp)
         page = ctx.new_page()
+        # 成人内容提示自动允许（JS 对话框 + 页面同意按钮）。
+        _auto_allow_adult(page)
         page.goto(PAGE_URL, timeout=60000, wait_until="domcontentloaded")
         page.wait_for_timeout(8000)
+        _auto_allow_adult(page)
         embed = None
         for f in page.frames:
             u = f.url or ""
@@ -64,6 +94,8 @@ def _optimize_once(prompt, timeout_s=300):
         if embed is None:
             return ""
         page.wait_for_timeout(4000)
+        # 成人内容提示自动允许（embed 里的同意按钮也点掉）。
+        _auto_allow_adult(page, embed)
         embed.evaluate(
             "(brain) => { const bs = Array.from(document.querySelectorAll('button')); "
             "const b = bs.find(x => (x.innerText||'').includes(brain)); "

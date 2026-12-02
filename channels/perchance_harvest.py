@@ -24,6 +24,39 @@ import sys
 
 PAGE_URL = "https://perchance.org/ai-text-to-image-generator"
 TOTAL_MS = 240000
+# 成人内容提示自动允许（爸爸令，2026-12-02）：页面若弹出任何关于成人内容
+# 的生成/展示/回传提示，一律自动允许。JS 对话框直接点接受；页面里的同意
+# 按钮（Allow/Accept/Continue 等）看到就点。
+ADULT_ALLOW_WORDS = ("allow", "accept", "continue", "agree", "i understand",
+                     "yes", "enter", "confirm", "got it", "ok")
+
+
+def _auto_allow_adult(page, embed=None):
+    """给页面挂 JS 对话框自动接受，并点掉可见的成人内容同意按钮。
+    返回点了几个按钮（0 = 没看到提示）。"""
+    try:
+        page.on("dialog", lambda d: d.accept())
+    except Exception:
+        pass
+    clicked = 0
+    for frame in [page] + ([embed] if embed is not None else []):
+        try:
+            n = frame.evaluate(
+                """(words) => {
+                    let c = 0;
+                    for (const b of document.querySelectorAll('button, a, [role=button]')) {
+                        const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+                        if (!t) continue;
+                        if (words.some(w => t === w || t.startsWith(w + ' ') || t.includes(' ' + w))) {
+                            try { b.click(); c++; } catch (e) {}
+                        }
+                    }
+                    return c;
+                }""", list(ADULT_ALLOW_WORDS))
+            clicked += int(n or 0)
+        except Exception:
+            pass
+    return clicked
 
 
 def _harvest_once(headless, timeout_ms=TOTAL_MS):
@@ -62,7 +95,11 @@ def _harvest_once(headless, timeout_ms=TOTAL_MS):
         ctx = browser.new_context() if hasattr(browser, "new_context") else browser
         ctx.on("response", on_response)
         page = ctx.new_page() if hasattr(ctx, "new_page") else browser.new_page()
+        # 成人内容提示自动允许（JS 对话框 + 页面同意按钮）。
+        _auto_allow_adult(page)
         page.goto(PAGE_URL, timeout=60000, wait_until="domcontentloaded")
+        page.wait_for_timeout(2000)
+        _auto_allow_adult(page)
         embed = None
         for _ in range(30):
             page.wait_for_timeout(2000)
@@ -76,6 +113,8 @@ def _harvest_once(headless, timeout_ms=TOTAL_MS):
         if embed is None:
             return None
         page.wait_for_timeout(3000)
+        # 成人内容提示自动允许（embed 里的同意按钮也点掉）。
+        _auto_allow_adult(page, embed)
         # 鼠标移到生成按钮附近（给 Turnstile 行为信号），再 JS 点生成。
         try:
             btn = embed.locator("#generateButtonEl")
