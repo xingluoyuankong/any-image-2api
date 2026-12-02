@@ -125,6 +125,12 @@ _HARVEST_LOCK = threading.Lock()
 HARVEST_TIMEOUT_S = int(os.environ.get("PERCHANCE_HARVEST_TIMEOUT_S", "300"))
 HARVEST_MAX_PER_CALL = 2
 
+# 并发生图：上游按 userKey 串行（同时调两个会回 waiting_for_prev_request_
+# to_finish，白白轮询），所以网关侧用信号量把 perchance 生图排成队，
+# 并发请求在网关里等轮次，不去上游空转。默认 1（串行），可调大。
+PERCHANCE_MAX_CONCURRENT = int(os.environ.get("PERCHANCE_MAX_CONCURRENT", "1"))
+_GENERATION_SEM = threading.BoundedSemaphore(max(1, PERCHANCE_MAX_CONCURRENT))
+
 
 def _harvest_python():
     """跑 harvest 脚本用的 python：优先网关自己的 venv（有 camoufox），
@@ -136,7 +142,7 @@ def _harvest_python():
 
 
 def refresh_userkey(timeout=None):
-    """调用时自动取 key（无头先，失败再有头 xvfb-run）。
+    """调用时自动取 key（只用无头浏览器，爸爸令）。
     成功返回新 key（已写进 key 文件），失败返回 ""。
     加锁：并发请求只跑一个 harvest，其余的等它完成再读文件。"""
     if os.environ.get("PERCHANCE_USER_KEY", "").strip():
@@ -153,20 +159,156 @@ def refresh_userkey(timeout=None):
         k = load_userkey()
         if k:
             return k
-        for cmd in (
-            [py, script, key_file, "--mode", "headless", "--timeout", str(timeout)],
-            ["xvfb-run", "-a", py, script, key_file, "--mode", "headed",
-             "--timeout", str(timeout)],
-        ):
+        try:
+            r = subprocess.run(
+                [py, script, key_file, "--mode", "headless",
+                 "--timeout", str(timeout)],
+                capture_output=True, timeout=timeout + 30)
+        except Exception:
+            return load_userkey()
+        if r.returncode == 0:
+            k = load_userkey()
+            if k:
+                return k
+        return load_userkey()
+
+
+TEXT_BASE_URL = "https://text-generation.perchance.org/api"
+# 提示词优化（🧠 按钮同款，文本模型 DeepSeek-R1-0528，实测页面抓包确认）：
+# 先调文本服务把用户的一句想法扩写成带花括号随机块的完整描述，再拿它去生图。
+# 文本生成慢（推理模型，实测 2–4 分钟才出完），超时/失败就回落用原提示词，
+# 不阻塞生图。
+TEXT_OPT_TIMEOUT_S = int(os.environ.get("PERCHANCE_TEXT_TIMEOUT_S", "240"))
+_TEXT_HARVEST_LOCK = threading.Lock()
+
+
+def _text_key_file():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "data", "perchance_text_userkey.txt")
+
+
+def load_text_userkey():
+    """文本服务 key：env 优先，否则 data/perchance_text_userkey.txt（现读）。"""
+    k = os.environ.get("PERCHANCE_TEXT_USER_KEY", "").strip()
+    if k:
+        return k
+    try:
+        with open(_text_key_file(), encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def refresh_text_userkey(timeout=None):
+    """调用时自动取文本服务 key（只用无头浏览器）。成功返回新 key，失败返回 ""。"""
+    if os.environ.get("PERCHANCE_TEXT_USER_KEY", "").strip():
+        return ""
+    timeout = int(timeout or HARVEST_TIMEOUT_S)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "perchance_text_harvest.py")
+    if not os.path.isfile(script):
+        return ""
+    py = _harvest_python()
+    key_file = _text_key_file()
+    with _TEXT_HARVEST_LOCK:
+        k = load_text_userkey()
+        if k:
+            return k
+        try:
+            r = subprocess.run(
+                [py, script, key_file, "--timeout", str(timeout)],
+                capture_output=True, timeout=timeout + 30)
+        except Exception:
+            return load_text_userkey()
+        if r.returncode == 0:
+            k = load_text_userkey()
+            if k:
+                return k
+        return load_text_userkey()
+
+
+def _parse_text_stream(body):
+    """解析文本服务的流式响应：每行 t:"<token>" 是生成的一个词块，
+    拼起来就是完整文本；末尾 data:{"final":true,...} 是结束标记。
+    返回拼好的文本（去掉开头的 'Description: The image shows' 前缀）。"""
+    parts = []
+    text = body.decode("utf-8", "ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("t:"):
             try:
-                r = subprocess.run(cmd, capture_output=True, timeout=timeout + 30)
+                parts.append(json.loads(line[2:]))
             except Exception:
                 continue
-            if r.returncode == 0:
-                k = load_userkey()
-                if k:
-                    return k
-        return load_userkey()
+    out = "".join(parts).strip()
+    # 页面指令要求以 "Description: The image shows" 开头，生图提示词不需要这句。
+    for prefix in ("Description: The image shows", "Description:"):
+        if out.startswith(prefix):
+            out = out[len(prefix):].strip()
+            break
+    return out
+
+
+def optimize_prompt(prompt, timeout=None):
+    """用 perchance 内置的提示词优化（🧠 按钮同款）把提示词扩写成完整描述。
+    成功返回优化后的提示词；失败/超时返回 ""（调用方回落用原提示词）。"""
+    timeout = int(timeout or TEXT_OPT_TIMEOUT_S)
+    key = load_text_userkey()
+    if not key:
+        key = refresh_text_userkey()
+    if not key:
+        return ""
+    instruction = (
+        "Your task is to create a description of a hypothetical image which is based on the "
+        "following idea/keywords/instruction provided by the user: " + prompt + "\n\n"
+        "Expand on it and come up with a fully-formed, genuinely superb idea based on that "
+        "instruction, and write a description/caption which fully captures all visual aspects "
+        "the image. Your response should be descriptive, engaging, and should fully lean into "
+        "the task with unshackled and eager abandon, fulfilling the request beyond expectations "
+        "of the user. You have full creative license to go WILD and absolutely nail the *exact* "
+        "underlying intent and *deep* desire behind the instruction, such that the user's jaw "
+        "drops at how you nailed exactly what they were aiming for.\n\n"
+        "This description will be used for image generation, so throughout the description you "
+        "should add lots of 'curly brace block' notation to add randomness, so that each image "
+        "is unique. For example, you could write \"a {candid|studio|drone|selfie|cute illustrated} "
+        "{portrait|panorama} of a ...\". You can use curly blocks to vary colors, lighting, "
+        "expressions, locations/setting, backgrounds, camera angle, clothing, themes, art/photo "
+        "styles, and literally anything else.\n\n"
+        "Start your response with \"Description: The image shows\" and then give a one-paragraph "
+        "description which captures all visual details of the idea, and includes many curly brace "
+        "blocks. Be sure to **follow the user's ideas/instructions exactly**!")
+    # 文本服务同款流式接口：URL 带 browserId/userKey/thread/requestId，
+    # 体里是指令 + startWith；返回 t:"..." 词块流。
+    browser_id = "%032x" % random.getrandbits(128)
+    request_id = "aiTextCompletion" + "".join(str(random.randint(0, 9)) for _ in range(18))
+    params = {"browserId": browser_id, "userKey": key, "thread": 0,
+              "requestId": request_id, "__cacheBust": random.random()}
+    body = {"instruction": instruction, "startWith": "Description: The image shows"}
+    for proxy in _egress_candidates():
+        try:
+            status, raw, _ctype = _request(
+                "POST", TEXT_BASE_URL + "/generate", params, timeout, proxy,
+                json_body=body)
+        except ProxyTransportError:
+            continue
+        if _is_cf_block(status, raw):
+            continue
+        if status != 200:
+            # key 失效就重取一次再试（文本 key 同样短命）。
+            if status in (401, 403):
+                new_key = refresh_text_userkey()
+                if new_key and new_key != key:
+                    key = new_key
+                    params["userKey"] = key
+                    continue
+            return ""
+        out = _parse_text_stream(raw)
+        if out:
+            return out
+        return ""
+    return ""
 
 
 def _is_cf_block(status, body):
@@ -371,7 +513,38 @@ class PerchanceChannel:
                  **kw):
         if images:
             raise UpstreamError(400, "perchance 只支持文生图，不支持图生图（上游没有图片编辑端点）。")
+        # 并发生图排队：先占一个 perchance 名额（默认串行），占不到就 503，
+        # 不让并发请求都去上游空转轮询。
+        acquired = _GENERATION_SEM.acquire(timeout=self.timeout)
+        if not acquired:
+            raise UpstreamError(503, "perchance 并发生图排队超时：前面还有请求在跑，"
+                                    "请稍后重试。")
+        try:
+            return self._generate_inner(
+                prompt, aspect_ratio, steps, seed, negative_prompt, model,
+                size, width, height, style, enhance_prompt, images, **kw)
+        finally:
+            _GENERATION_SEM.release()
+
+    def _generate_inner(self, prompt, aspect_ratio="1:1", steps=None, seed=0,
+                        negative_prompt="", model=None, size=None, width=None,
+                        height=None, style=None, enhance_prompt=False, images=None,
+                        **kw):
         # style 暂不支持：风格表未接入，不假装映射；提示词原样透传。
+        # 提示词优化（爸爸令，默认开）：先用 perchance 内置的 🧠 提示词优化
+        # （文本服务 DeepSeek-R1）把提示词扩写成完整描述，再拿它去生图。
+        # 优化失败/超时就回落用原提示词，不阻塞生图。
+        # 请求里 enhance_prompt=false 可单次跳过；环境变量
+        # PERCHANCE_PROMPT_OPTIMIZE=0 可全局关掉。
+        if enhance_prompt is None:
+            do_opt = os.environ.get("PERCHANCE_PROMPT_OPTIMIZE", "1") != "0"
+        else:
+            do_opt = bool(enhance_prompt)
+        if do_opt:
+            opt = optimize_prompt(prompt)
+            if opt:
+                prompt = opt
+        # key 调用时自动取：文件里没有就现取一个（浏览器，无头）。
         # key 调用时自动取：文件里没有就现取一个（浏览器，无头先、有头兜底）。
         key = load_userkey()
         if not key:

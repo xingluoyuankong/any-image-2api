@@ -29,6 +29,8 @@ sys.path.insert(0, REPO)
 import channels.perchance as mod  # noqa: E402  (package import: 相对导入 .solver 才能工作)
 
 REAL_REQUEST = mod._request
+# 默认不跑真的提示词优化（会调文本服务）；优化路径由 J 组单独测。
+mod.optimize_prompt = lambda prompt, timeout=None: ""
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 CF_HTML = ("<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
@@ -337,6 +339,53 @@ try:
         check("unreachable SOCKS raises ProxyTransportError", True)
 finally:
     srv.shutdown()
+
+# --- J) prompt optimization ---
+print("J) prompt optimization")
+# J1: _parse_text_stream 拼词块 + 去前缀
+stream = ('t:"Description: The image shows"\n\nt:" a {red|green} apple"\n\n'
+          't:", on a wooden table."\n\n'
+          'data:{"text":"","final":true,"stopReason":"natural"}\n')
+out = mod._parse_text_stream(stream.encode())
+check("stream tokens joined", out == "a {red|green} apple, on a wooden table.", f"got {out!r}")
+check("empty stream -> empty", mod._parse_text_stream(b"") == "")
+# J2: generate 用优化后的提示词去生图
+calls = []
+mod.optimize_prompt = lambda prompt, timeout=None: "OPTIMIZED PROMPT"
+mod._egress_candidates = lambda preferred=None: [None]
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "k9",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], calls)
+out = make_ch().generate("a red apple", aspect_ratio="1:1", seed=0, enhance_prompt=True)
+check("returns b64 with optimized prompt", out == base64.b64encode(PNG).decode())
+check("generate used optimized prompt",
+      calls[0]["json_body"].get("prompt") == "OPTIMIZED PROMPT",
+      f"got {calls[0]['json_body'].get('prompt')!r}")
+# J3: optimize_prompt 返回 "" 时回落用原提示词
+calls = []
+mod.optimize_prompt = lambda prompt, timeout=None: ""
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "k9",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], calls)
+out = make_ch().generate("a red apple", aspect_ratio="1:1", seed=0, enhance_prompt=True)
+check("falls back to original prompt on empty opt",
+      calls[0]["json_body"].get("prompt") == "a red apple")
+# J4: enhance_prompt=None（网关未传）时走默认开
+calls = []
+mod.optimize_prompt = lambda prompt, timeout=None: "OPTIMIZED PROMPT"
+mod._request = fake_request_factory([
+    ("/generate", 200, json.dumps({"status": "success", "imageId": "k9",
+                                    "fileExtension": "png"}).encode()),
+    ("/downloadTemporaryImage", 200, PNG),
+], calls)
+out = make_ch().generate("a red apple", aspect_ratio="1:1", seed=0, enhance_prompt=None)
+check("enhance_prompt=None defaults to optimize",
+      calls[0]["json_body"].get("prompt") == "OPTIMIZED PROMPT")
+mod.optimize_prompt = lambda prompt, timeout=None: ""
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

@@ -731,7 +731,7 @@ def _do_generate_inner(channel_name, model, prompt, body):
                             negative_prompt=body.get("negative_prompt", ""),
                             model=model, size=body.get("size"),
                             width=body.get("width"), height=body.get("height"),
-                            style=style, enhance_prompt=bool(body.get("enhance_prompt", False)),
+                            style=style, enhance_prompt=body.get("enhance_prompt"),
                             images=images)
     dt = round(time.time() - t0, 2)
     last = {"upstream_model": upstream_model, "width": width, "height": height,
