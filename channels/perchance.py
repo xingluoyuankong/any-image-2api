@@ -253,8 +253,20 @@ def _parse_text_stream(body):
 
 def optimize_prompt(prompt, timeout=None):
     """用 perchance 内置的提示词优化（🧠 按钮同款）把提示词扩写成完整描述。
-    成功返回优化后的提示词；失败/超时返回 ""（调用方回落用原提示词）。"""
+    成功返回优化后的提示词；失败/超时返回 ""（调用方回落用原提示词）。
+    文本服务对原始 HTTP 一律 CF 403（直连/WARP 都拦），所以先试原始 HTTP
+    （万一有干净出口能通就快），不通就走真浏览器（慢但稳）。"""
     timeout = int(timeout or TEXT_OPT_TIMEOUT_S)
+    # 1) 原始 HTTP 快路径（有干净出口时能通）。
+    out = _optimize_prompt_http(prompt, timeout=timeout)
+    if out:
+        return out
+    # 2) 浏览器路径（文本服务 CF 只认真浏览器）。
+    return _optimize_prompt_browser(prompt, timeout=timeout)
+
+
+def _optimize_prompt_http(prompt, timeout=None):
+    """原始 HTTP 调文本服务。成功返回优化后的提示词，失败返回 ""。"""
     key = load_text_userkey()
     if not key:
         key = refresh_text_userkey()
@@ -309,6 +321,32 @@ def optimize_prompt(prompt, timeout=None):
             return out
         return ""
     return ""
+
+
+def _optimize_prompt_browser(prompt, timeout=None):
+    """浏览器版提示词优化（文本服务 CF 只认真浏览器时用）。
+    调 perchance_text_opt.py（无头），它打开生图页点 🧠、输入提示词、点
+    Generate，截 text /generate 响应体拼出优化后的提示词。
+    成功返回优化后的提示词，失败返回 ""。"""
+    timeout = int(timeout or TEXT_OPT_TIMEOUT_S)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "perchance_text_opt.py")
+    if not os.path.isfile(script):
+        return ""
+    py = _harvest_python()
+    try:
+        r = subprocess.run(
+            [py, script, prompt, "--timeout", str(timeout)],
+            capture_output=True, timeout=timeout + 60, text=True)
+    except Exception:
+        return ""
+    if r.returncode != 0:
+        return ""
+    try:
+        d = json.loads((r.stdout or "").strip().splitlines()[-1])
+        return (d.get("optimized") or "").strip()
+    except Exception:
+        return ""
 
 
 def _is_cf_block(status, body):

@@ -29,6 +29,7 @@ sys.path.insert(0, REPO)
 import channels.perchance as mod  # noqa: E402  (package import: 相对导入 .solver 才能工作)
 
 REAL_REQUEST = mod._request
+REAL_OPTIMIZE = mod.optimize_prompt
 # 默认不跑真的提示词优化（会调文本服务）；优化路径由 J 组单独测。
 mod.optimize_prompt = lambda prompt, timeout=None: ""
 
@@ -386,6 +387,23 @@ out = make_ch().generate("a red apple", aspect_ratio="1:1", seed=0, enhance_prom
 check("enhance_prompt=None defaults to optimize",
       calls[0]["json_body"].get("prompt") == "OPTIMIZED PROMPT")
 mod.optimize_prompt = lambda prompt, timeout=None: ""
+# J5: HTTP 不通时走浏览器兜底
+import subprocess as _sp
+# 恢复真实的 optimize_prompt（wrapper），mock 掉 HTTP 与浏览器子进程
+_real_http = mod._optimize_prompt_http
+mod._optimize_prompt_http = lambda prompt, timeout=None: ""
+class _FakeRun:
+    returncode = 0
+    stdout = json.dumps({"optimized": "BROWSER OPTIMIZED PROMPT"}, ensure_ascii=False) + "\n"
+_real_run = _sp.run
+_sp.run = lambda *a, **k: _FakeRun()
+try:
+    out = REAL_OPTIMIZE("a red apple")
+    check("browser fallback returns optimized prompt", out == "BROWSER OPTIMIZED PROMPT", f"got {out!r}")
+finally:
+    _sp.run = _real_run
+    mod._optimize_prompt_http = _real_http
+    mod.optimize_prompt = lambda prompt, timeout=None: ""
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
